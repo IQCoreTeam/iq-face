@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ChainFilter, TopNavSection } from "../types.ts";
 import {
   CubeIcon,
@@ -43,6 +43,20 @@ export function Header({
   onGoHome,
 }: HeaderProps) {
   const searchRef = useRef<HTMLInputElement>(null);
+  const [compactPlaceholder, setCompactPlaceholder] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 520px)").matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 520px)");
+    const sync = () => setCompactPlaceholder(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -80,7 +94,9 @@ export function Header({
               className="header-search-input"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search models, datasets, users..."
+              placeholder={
+                compactPlaceholder ? "Search models..." : "Search models, datasets, users..."
+              }
               autoComplete="off"
               spellCheck={false}
             />

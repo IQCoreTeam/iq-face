@@ -93,10 +93,15 @@ export function ModelRepoView({
   const taskMeta = TASK_METADATA[repo.task];
   const primaryFile: ModelFileEntry = repo.files[0]!;
   const primaryMediaUrl = buildGatewayMediaUrl(primaryFile.sourceSig, repo.chain);
-  const primaryTorrentFile = repo.files.find((f) => f.manifestSig) ?? primaryFile;
-  const primaryTorrentUrl = primaryTorrentFile.manifestSig
+  const primaryTorrentFile =
+    repo.files.find((f) => Boolean(f.manifestSig && f.infoHash)) ??
+    repo.files.find((f) => Boolean(f.manifestSig)) ??
+    repo.files.find((f) => Boolean(f.infoHash)) ??
+    null;
+  const primaryMagnetUri = primaryTorrentFile ? buildWebSeedMagnetUri(primaryTorrentFile) : null;
+  const primaryTorrentUrl = primaryTorrentFile?.manifestSig
     ? buildTorrentWebSeedUrl(primaryTorrentFile.manifestSig)
-    : buildWebSeedMagnetUri(primaryTorrentFile);
+    : primaryMagnetUri;
   const weightsUrl = buildWeightsRunUrl(repo);
   const solStorageEstimate = estimateSolanaIqCost(repo.totalBytes, {
     fileCount: repo.files.length,
@@ -136,15 +141,18 @@ curl -L -o "${primaryFile.filename}" \\
 # Verify SHA-256 integrity
 echo "${primaryFile.sha256}  ${primaryFile.filename}" | shasum -a 256 -c`;
 
-  const torrentSnippet = primaryTorrentFile.manifestSig
+  const torrentSnippet = primaryTorrentFile?.manifestSig && primaryMagnetUri
     ? `# Download BitTorrent v1 .torrent with permanent IQ HTTP WebSeed
 curl -L -o "${primaryTorrentFile.filename}.torrent" \\
   "${buildTorrentWebSeedUrl(primaryTorrentFile.manifestSig)}"
 
 # Or open WebSeed magnet directly in aria2c / Transmission / qBittorrent
-aria2c "${buildWebSeedMagnetUri(primaryTorrentFile)}"`
-    : `# Open WebSeed magnet link pointing directly to IQ Gateway
-aria2c "${buildWebSeedMagnetUri(primaryTorrentFile)}"`;
+aria2c "${primaryMagnetUri}"`
+    : primaryMagnetUri
+      ? `# Open WebSeed magnet link pointing directly to IQ Gateway
+aria2c "${primaryMagnetUri}"`
+      : `# Direct multi-connection HTTP Range download from IQ Gateway
+aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
 
   const activeSnippet =
     snippetTab === "js" ? jsSnippet : snippetTab === "curl" ? curlSnippet : torrentSnippet;
@@ -284,14 +292,16 @@ aria2c "${buildWebSeedMagnetUri(primaryTorrentFile)}"`;
                 </a>
               )}
 
-              <button
-                type="button"
-                className="repo-action-btn"
-                onClick={() => copyText("torrent-link", primaryTorrentUrl)}
-              >
-                {copiedKey === "torrent-link" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
-                <span>{copiedKey === "torrent-link" ? "Copied .torrent" : "Copy .torrent"}</span>
-              </button>
+              {primaryTorrentUrl && (
+                <button
+                  type="button"
+                  className="repo-action-btn"
+                  onClick={() => copyText("torrent-link", primaryTorrentUrl)}
+                >
+                  {copiedKey === "torrent-link" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                  <span>{copiedKey === "torrent-link" ? "Copied .torrent" : "Copy .torrent"}</span>
+                </button>
+              )}
 
               <div className="use-model-wrap">
                 <button
@@ -795,7 +805,7 @@ aria2c "${buildWebSeedMagnetUri(primaryTorrentFile)}"`;
                                 >
                                   <span>.torrent</span>
                                 </a>
-                              ) : (
+                              ) : magnetUri ? (
                                 <button
                                   type="button"
                                   className="file-icon-action"
@@ -806,7 +816,7 @@ aria2c "${buildWebSeedMagnetUri(primaryTorrentFile)}"`;
                                     {copiedKey === `mag-${file.id}` ? "Copied magnet" : "Magnet"}
                                   </span>
                                 </button>
-                              )}
+                              ) : null}
                             </div>
                           </td>
                         </tr>

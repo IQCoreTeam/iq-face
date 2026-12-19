@@ -70,13 +70,13 @@ export function buildTorrentWebSeedUrl(
 }
 
 export function buildWebSeedMagnetUri(
-  file: Pick<ModelFileEntry, "filename" | "sourceSig" | "manifestSig" | "infoHash" | "sha256" | "chain">,
+  file: Pick<ModelFileEntry, "filename" | "sourceSig" | "manifestSig" | "infoHash" | "chain">,
   gateway = DEFAULT_GATEWAY,
-): string {
-  const infoHash =
-    file.infoHash && isValidInfoHash(file.infoHash)
-      ? file.infoHash.toLowerCase()
-      : file.sha256.slice(0, 40).toLowerCase();
+): string | null {
+  if (!file.infoHash || !isValidInfoHash(file.infoHash)) {
+    return null;
+  }
+  const infoHash = file.infoHash.toLowerCase();
   const ws = buildGatewayMediaUrl(file.sourceSig, file.chain, gateway);
   const params = new URLSearchParams({ dn: file.filename, ws });
   if (file.chain === "solana" && file.manifestSig && isValidSolanaSig(file.manifestSig)) {

@@ -260,9 +260,18 @@ describe("gateway, Solscan, BscScan, WebSeed, and weights.sol link builders", ()
       (r) => r.repoId === "huihui-ai/Huihui-Qwen3.5-2B-abliterated",
     )!;
     const magnet = buildWebSeedMagnetUri(qwenRepo.files[0]!);
+    expect(magnet).not.toBeNull();
     expect(magnet).toContain("magnet:?xt=urn:btih:b40b2f2ee3ac03e25c6abc174fae945bb70dab31");
     expect(magnet).toContain("ws=https%3A%2F%2Fgateway.solanainternet.com%2Fmedia%2F");
     expect(magnet).toContain("xs=https%3A%2F%2Fgateway.solanainternet.com%2Ftorrent%2F");
+
+    const pocketRepo = VERIFIED_MODEL_REPOS.find(
+      (r) => r.repoId === "kyutai/Pocket-TTS-100M",
+    )!;
+    const companionWithoutInfoHash = pocketRepo.files.find((f) => !f.infoHash)!;
+    expect(companionWithoutInfoHash).toBeDefined();
+    expect(buildWebSeedMagnetUri(companionWithoutInfoHash)).toBeNull();
+
     expect(buildWeightsRunUrl(qwenRepo)).toBe(`https://weights.sol.site/?sig=${sampleSig}`);
     expect(formatBytes(1_270_809_024)).toBe("1.18 GiB");
     expect(shortHash(sampleSig, 7, 0)).toBe("5QB5JBd");

@@ -2422,10 +2422,13 @@ button {
   padding-block-start: 12px;
   border-block-start: 1px solid var(--border-subtle);
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
+  flex-direction: column;
+  align-items: stretch;
   gap: 10px;
+}
+
+.space-card-footer .repo-run-cta {
+  align-self: flex-end;
 }
 
 .space-runtime-meta {
