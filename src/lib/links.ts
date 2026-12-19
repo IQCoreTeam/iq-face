@@ -1,0 +1,166 @@
+import type { ChainId, ModelFileEntry, ModelRepo } from "../types.ts";
+
+export const DEFAULT_GATEWAY = "https://gateway.solanainternet.com";
+export const FALLBACK_GATEWAY = "https://gateway.iqlabs.dev";
+export const SOLANA_BOARD_PDA = "H1jcnTCaMhN6fsT81QyvpBLiNfXeeGn8j2LGTNHsd3f4";
+export const BSC_IQ_CONTRACT = "0x88af59e58C7E5DcbE7cc12972B90cff3fEEF7223";
+export const BSC_DB_ROOT = "iq6900-codein-feed-v1";
+export const BSC_TABLE_NAME = "global-feed";
+export const WEIGHTS_SOL_URL = "https://weights.sol.site";
+export const FOREVER_MAGNET_URL = "https://forevermagnet.sol.site";
+export const INSCRIBE_CODES_URL = "https://inscribe.codes";
+
+const SOLANA_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{64,96}$/;
+const EVM_TX_RE = /^0x[a-f0-9]{64}$/i;
+const SHA256_RE = /^[a-f0-9]{64}$/i;
+const INFOHASH_RE = /^[a-f0-9]{40}$/i;
+
+export function normalizeBaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, "");
+}
+
+export function isValidSolanaSig(value: unknown): value is string {
+  return typeof value === "string" && SOLANA_SIG_RE.test(value.trim());
+}
+
+export function isValidEvmTxHash(value: unknown): value is string {
+  return typeof value === "string" && EVM_TX_RE.test(value.trim());
+}
+
+export function isValidSha256(value: unknown): value is string {
+  return typeof value === "string" && SHA256_RE.test(value.trim());
+}
+
+export function isValidInfoHash(value: unknown): value is string {
+  return typeof value === "string" && INFOHASH_RE.test(value.trim());
+}
+
+export function buildGatewayMediaUrl(
+  sourceSig: string,
+  chain: ChainId = "solana",
+  gateway = DEFAULT_GATEWAY,
+): string {
+  const origin = normalizeBaseUrl(gateway);
+  const cleanSig = encodeURIComponent(sourceSig.trim());
+  if (chain === "bsc") {
+    return `${origin}/media/${cleanSig}?network=bsc`;
+  }
+  return `${origin}/media/${cleanSig}`;
+}
+
+export function buildGatewayViewUrl(
+  sig: string,
+  chain: ChainId = "solana",
+  gateway = DEFAULT_GATEWAY,
+): string {
+  const origin = normalizeBaseUrl(gateway);
+  const cleanSig = encodeURIComponent(sig.trim());
+  if (chain === "bsc") {
+    return `${origin}/view/${cleanSig}?network=bsc`;
+  }
+  return `${origin}/view/${cleanSig}`;
+}
+
+export function buildTorrentWebSeedUrl(
+  manifestSig: string,
+  gateway = DEFAULT_GATEWAY,
+): string {
+  const origin = normalizeBaseUrl(gateway);
+  return `${origin}/torrent/${encodeURIComponent(manifestSig.trim())}.torrent`;
+}
+
+export function buildWebSeedMagnetUri(
+  file: Pick<ModelFileEntry, "filename" | "sourceSig" | "manifestSig" | "infoHash" | "sha256" | "chain">,
+  gateway = DEFAULT_GATEWAY,
+): string {
+  const infoHash =
+    file.infoHash && isValidInfoHash(file.infoHash)
+      ? file.infoHash.toLowerCase()
+      : file.sha256.slice(0, 40).toLowerCase();
+  const ws = buildGatewayMediaUrl(file.sourceSig, file.chain, gateway);
+  const params = new URLSearchParams({ dn: file.filename, ws });
+  if (file.chain === "solana" && file.manifestSig && isValidSolanaSig(file.manifestSig)) {
+    const origin = normalizeBaseUrl(gateway);
+    params.set("tr", `${origin}/announce/${encodeURIComponent(file.manifestSig.trim())}`);
+    params.set("xs", buildTorrentWebSeedUrl(file.manifestSig, origin));
+  }
+  return `magnet:?xt=urn:btih:${infoHash}&${params.toString()}`;
+}
+
+export function buildExplorerTxUrl(sig: string, chain: ChainId = "solana"): string {
+  const clean = encodeURIComponent(sig.trim());
+  if (chain === "bsc") {
+    return `https://bscscan.com/tx/${clean}`;
+  }
+  return `https://solscan.io/tx/${clean}`;
+}
+
+export function buildSolscanAccountUrl(address: string): string {
+  return `https://solscan.io/account/${encodeURIComponent(address.trim())}`;
+}
+
+export function buildBscAddressUrl(address: string): string {
+  return `https://bscscan.com/address/${encodeURIComponent(address.trim())}`;
+}
+
+export function buildGatewayTableUrl(chain: ChainId = "solana", gateway = DEFAULT_GATEWAY): string {
+  const origin = normalizeBaseUrl(gateway);
+  if (chain === "bsc") {
+    return `${origin}/table/${encodeURIComponent(BSC_DB_ROOT)}/${encodeURIComponent(BSC_TABLE_NAME)}/rows?network=bsc&kind=forever-magnet&limit=50`;
+  }
+  return `${origin}/table/${encodeURIComponent(SOLANA_BOARD_PDA)}/rows?limit=100`;
+}
+
+export function buildForeverMagnetUrl(sig?: string): string {
+  const base = normalizeBaseUrl(FOREVER_MAGNET_URL);
+  if (!sig || !sig.trim()) return `${base}/`;
+  return `${base}/?id=${encodeURIComponent(sig.trim())}`;
+}
+
+export function buildWeightsRunUrl(repo: Pick<ModelRepo, "format" | "primarySourceSig" | "weightsDeepLink">): string {
+  if (repo.weightsDeepLink) return repo.weightsDeepLink;
+  if (repo.format === "GGUF" && isValidSolanaSig(repo.primarySourceSig)) {
+    return `${WEIGHTS_SOL_URL}/?sig=${encodeURIComponent(repo.primarySourceSig)}`;
+  }
+  return `${WEIGHTS_SOL_URL}/`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 ** 2) {
+    const kib = bytes / 1024;
+    return `${kib >= 100 ? kib.toFixed(0) : kib.toFixed(1)} KiB`;
+  }
+  if (bytes < 1024 ** 3) {
+    const mib = bytes / 1024 ** 2;
+    return `${mib >= 100 ? mib.toFixed(1) : mib.toFixed(1)} MiB`;
+  }
+  return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+}
+
+export function formatExactBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  return `${Math.round(bytes).toLocaleString("en-US")} B`;
+}
+
+export function shortHash(value: string, head = 6, tail = 4): string {
+  const clean = value.trim();
+  if (tail <= 0) return clean.slice(0, head);
+  if (clean.length <= head + tail + 3) return clean;
+  return `${clean.slice(0, head)}...${clean.slice(-tail)}`;
+}
+
+export function formatRelativeTime(unixSeconds: number | null, nowSeconds = Math.floor(Date.now() / 1000)): string {
+  if (!unixSeconds || !Number.isFinite(unixSeconds)) return "Permanent on-chain";
+  const diff = Math.max(0, nowSeconds - unixSeconds);
+  if (diff < 60) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86_400) return `${Math.floor(diff / 3600)}h ago`;
+  const days = Math.floor(diff / 86_400);
+  if (days < 30) return `${days} day${days === 1 ? "" : "s"} ago`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `${months} month${months === 1 ? "" : "s"} ago`;
+  const years = Math.floor(months / 12);
+  return `${years} year${years === 1 ? "" : "s"} ago`;
+}

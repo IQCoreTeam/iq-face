@@ -1,0 +1,29 @@
+{
+  "name": "iq-huggingface",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Hugging Face-style On-Chain AI Model Hub powered by IQ on Solana and BNB Smart Chain.",
+  "author": "NubsCarson <nubs@nubs.site>",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.3"
+  }
+}
