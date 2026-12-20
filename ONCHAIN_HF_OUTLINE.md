@@ -58,4 +58,10 @@ Every file in **Files and versions** opens a file inspector drawer (`src/compone
 - **BSC IQ**: Queries live `eth_gasPrice` (defaulting to the measured 0.05 Gwei BSC floor) and live contract `basicFee()` (0.0005 BNB) / `linkedListFee()` (0.0015 BNB) from `0x88af59e58C7E5DcbE7cc12972B90cff3fEEF7223`. Models EIP-7623 calldata gas (~3.38M gas per 80 KiB `sendCode` batch) and flags files over 25 MiB (recommending Solana for multi-100 MB / GB weights) and over 96 MiB (current single-file BSC gateway read ceiling).
 - **Wallets & Local Hashing** (`src/lib/wallets.ts`, `src/lib/manifest.ts`): Discovers Solana wallets (Wallet Standard + injected Phantom/Solflare/Backpack) and EVM wallets (EIP-6963 + `window.ethereum` with automatic switch to BSC chainId 56), reads live wallet balances, hashes local files client-side with Web Crypto, and exports clean v7 manifest JSON ready for inscription on `inscribe.codes`.
 
+## 6. Included Brand Assets
+
+Two transparent 256x256 mascot logos are bundled under `public/`:
+- `public/iq-hub-logo.png` (active default: IQ Brain + Chain Halo)
+- `public/iq-face-logo-alt.png` (alternate: Clean 1:1 Classic Homage)
+
 Powered by IQ.
