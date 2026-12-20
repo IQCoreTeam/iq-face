@@ -1,4 +1,4 @@
-import { TASK_METADATA, VERIFIED_MODEL_REPOS } from "../data/verified-catalog.ts";
+import { deriveRuntimeApps, TASK_METADATA, VERIFIED_MODEL_REPOS } from "../data/verified-catalog.ts";
 import type {
   ModelFileEntry,
   ModelFormat,
@@ -267,6 +267,7 @@ export function buildGroupedModelCatalog(
           signer: row.signer,
           hasTorrentSeed: row.hasPieces,
           fromLiveBoard: true,
+          ...(row.hasSourceSig ? {} : { noMediaPayload: true }),
         });
       }
       const totalBytes = files.reduce((sum, f) => sum + f.bytes, 0);
@@ -311,6 +312,7 @@ export function buildGroupedModelCatalog(
       signer: r.signer,
       hasTorrentSeed: r.hasPieces,
       fromLiveBoard: true,
+      ...(r.hasSourceSig ? {} : { noMediaPayload: true }),
     }));
     const totalBytes = files.reduce((sum, f) => sum + f.bytes, 0);
     const times = files.map((f) => f.blockTime).filter((t): t is number => typeof t === "number" && t > 0);
@@ -329,17 +331,16 @@ export function buildGroupedModelCatalog(
       paramCountMillions: params.millions,
       paramLabel: params.label,
       chain: first.chain,
-      license: "Open Weights",
+      license: "Not specified",
       summary:
         first.summary ||
-        `Permissionless ${format} model inscribed on ${first.chain === "bsc" ? "BNB Smart Chain" : "Solana"} via IQ.`,
-      architecture: `${format} (${quant}) On-Chain Community Model`,
+        `${format} weights published to the ${first.chain === "bsc" ? "BNB Smart Chain" : "Solana"} IQ board.`,
+      architecture: `${format} (${quant})`,
       runtimeEngine: format === "GGUF" ? "wllama WASM / llama.cpp" : "ONNX Runtime",
       browserRunnable,
       deviceTier: totalBytes <= 350 * 1024 * 1024 ? "phone-desktop" : "desktop-recommended",
       verified: files.every((f) => f.sha256.length === 64),
-      likes: 12,
-      apps: format === "GGUF" ? ["weights.sol", "Forever Magnet", "llama.cpp"] : ["Forever Magnet", "ONNX Runtime"],
+      apps: deriveRuntimeApps(format, browserRunnable),
       tags: [format.toLowerCase(), quant.toLowerCase(), first.chain === "bsc" ? "bsc-iq" : "solana-iq"],
       files,
       totalBytes,
@@ -350,7 +351,7 @@ export function buildGroupedModelCatalog(
       origin: "live-community",
       modelCardNotes: [
         `Discovered dynamically from the live ${first.chain === "bsc" ? "BSC IQ" : "Solana IQ"} on-chain board.`,
-        "Every file links directly to immutable blockchain storage via IQ Gateway and WebSeed.",
+        "Grouped by filename stem. Every file links to its payload transaction and the gateway /media/ stream.",
       ],
     });
   }

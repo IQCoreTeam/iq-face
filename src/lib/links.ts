@@ -1,4 +1,4 @@
-import type { ChainId, ModelFileEntry, ModelRepo } from "../types.ts";
+import type { ChainId, ModelFileEntry } from "../types.ts";
 
 export const DEFAULT_GATEWAY = "https://gateway.solanainternet.com";
 export const FALLBACK_GATEWAY = "https://gateway.iqlabs.dev";
@@ -6,9 +6,10 @@ export const SOLANA_BOARD_PDA = "H1jcnTCaMhN6fsT81QyvpBLiNfXeeGn8j2LGTNHsd3f4";
 export const BSC_IQ_CONTRACT = "0x88af59e58C7E5DcbE7cc12972B90cff3fEEF7223";
 export const BSC_DB_ROOT = "iq6900-codein-feed-v1";
 export const BSC_TABLE_NAME = "global-feed";
-export const WEIGHTS_SOL_URL = "https://weights.sol.site";
-export const FOREVER_MAGNET_URL = "https://forevermagnet.sol.site";
 export const INSCRIBE_CODES_URL = "https://inscribe.codes";
+export const IQ_LABS_URL = "https://iqlabs.dev";
+export const SOLANA_PUBLIC_RPC = "https://solana-rpc.publicnode.com";
+export const BSC_PUBLIC_RPC = "https://bsc-dataseed.bnbchain.org";
 
 const SOLANA_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{64,96}$/;
 const EVM_TX_RE = /^0x[a-f0-9]{64}$/i;
@@ -69,6 +70,19 @@ export function buildTorrentWebSeedUrl(
   return `${origin}/torrent/${encodeURIComponent(manifestSig.trim())}.torrent`;
 }
 
+/**
+ * The gateway builds .torrent files from Solana v7 manifests only, so a link is
+ * offered only when the file has a real Solana manifest signature and infohash.
+ */
+export function fileTorrentUrl(
+  file: Pick<ModelFileEntry, "chain" | "manifestSig" | "infoHash">,
+  gateway = DEFAULT_GATEWAY,
+): string | null {
+  if (file.chain !== "solana") return null;
+  if (!isValidSolanaSig(file.manifestSig) || !isValidInfoHash(file.infoHash)) return null;
+  return buildTorrentWebSeedUrl(file.manifestSig, gateway);
+}
+
 export function buildWebSeedMagnetUri(
   file: Pick<ModelFileEntry, "filename" | "sourceSig" | "manifestSig" | "infoHash" | "chain">,
   gateway = DEFAULT_GATEWAY,
@@ -111,18 +125,8 @@ export function buildGatewayTableUrl(chain: ChainId = "solana", gateway = DEFAUL
   return `${origin}/table/${encodeURIComponent(SOLANA_BOARD_PDA)}/rows?limit=100`;
 }
 
-export function buildForeverMagnetUrl(sig?: string): string {
-  const base = normalizeBaseUrl(FOREVER_MAGNET_URL);
-  if (!sig || !sig.trim()) return `${base}/`;
-  return `${base}/?id=${encodeURIComponent(sig.trim())}`;
-}
-
-export function buildWeightsRunUrl(repo: Pick<ModelRepo, "format" | "primarySourceSig" | "weightsDeepLink">): string {
-  if (repo.weightsDeepLink) return repo.weightsDeepLink;
-  if (repo.format === "GGUF" && isValidSolanaSig(repo.primarySourceSig)) {
-    return `${WEIGHTS_SOL_URL}/?sig=${encodeURIComponent(repo.primarySourceSig)}`;
-  }
-  return `${WEIGHTS_SOL_URL}/`;
+export function buildInscribeHandoffUrl(): string {
+  return `${normalizeBaseUrl(INSCRIBE_CODES_URL)}/`;
 }
 
 export function formatBytes(bytes: number): string {
@@ -133,8 +137,7 @@ export function formatBytes(bytes: number): string {
     return `${kib >= 100 ? kib.toFixed(0) : kib.toFixed(1)} KiB`;
   }
   if (bytes < 1024 ** 3) {
-    const mib = bytes / 1024 ** 2;
-    return `${mib >= 100 ? mib.toFixed(1) : mib.toFixed(1)} MiB`;
+    return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
   }
   return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
 }
@@ -152,7 +155,7 @@ export function shortHash(value: string, head = 6, tail = 4): string {
 }
 
 export function formatRelativeTime(unixSeconds: number | null, nowSeconds = Math.floor(Date.now() / 1000)): string {
-  if (!unixSeconds || !Number.isFinite(unixSeconds)) return "Permanent on-chain";
+  if (!unixSeconds || !Number.isFinite(unixSeconds)) return "unknown";
   const diff = Math.max(0, nowSeconds - unixSeconds);
   if (diff < 60) return "just now";
   if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
@@ -163,4 +166,9 @@ export function formatRelativeTime(unixSeconds: number | null, nowSeconds = Math
   if (months < 12) return `${months} month${months === 1 ? "" : "s"} ago`;
   const years = Math.floor(months / 12);
   return `${years} year${years === 1 ? "" : "s"} ago`;
+}
+
+export function formatUtcDate(unixSeconds: number | null): string {
+  if (!unixSeconds || !Number.isFinite(unixSeconds)) return "unknown";
+  return new Date(unixSeconds * 1000).toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
 }

@@ -3,7 +3,7 @@ import type { ChainFilter, TopNavSection } from "../types.ts";
 import {
   CubeIcon,
   DatabaseIcon,
-  IqHubLogo,
+  IqFaceLogo,
   MoonIcon,
   PlusIcon,
   SearchIcon,
@@ -64,6 +64,8 @@ export function Header({
         event.preventDefault();
         searchRef.current?.focus();
         searchRef.current?.select();
+      } else if (event.key === "Escape" && document.activeElement === searchRef.current) {
+        searchRef.current?.blur();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -78,10 +80,10 @@ export function Header({
             type="button"
             className="brand-button"
             onClick={onGoHome}
-            aria-label="IQ Hub home"
+            aria-label="IQ Face home"
           >
-            <IqHubLogo />
-            <span className="brand-name">IQ Hub</span>
+            <IqFaceLogo size={32} />
+            <span className="brand-name">IQ Face</span>
           </button>
 
           <label className="header-search" aria-label="Search models, datasets, spaces">
@@ -95,7 +97,7 @@ export function Header({
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
               placeholder={
-                compactPlaceholder ? "Search models..." : "Search models, datasets, users..."
+                compactPlaceholder ? "Search models..." : "Search models, datasets, spaces..."
               }
               autoComplete="off"
               spellCheck={false}

@@ -14,9 +14,10 @@ export type ModelFormat = "GGUF" | "ONNX" | "Safetensors";
 export type QuantTag = "Q4_K_M" | "INT8" | "Q4" | "Q8" | "FP16";
 export type TopNavSection = "models" | "datasets" | "spaces";
 export type RepoTab = "card" | "files" | "proof";
-export type SortOption = "trending" | "recent" | "largest" | "smallest" | "files";
+export const REPO_TAB_IDS: readonly RepoTab[] = ["card", "files", "proof"];
+export type SortOption = "recent" | "liked" | "largest" | "smallest" | "files";
 export type SidebarTab = "main" | "tasks" | "libraries" | "chains" | "licenses";
-export type RuntimeAppId = "weights.sol" | "Forever Magnet" | "llama.cpp" | "ONNX Runtime";
+export type RuntimeAppId = "llama.cpp" | "ONNX Runtime" | "WebGPU" | "WASM";
 
 export interface ModelFileEntry {
   readonly id: string;
@@ -33,6 +34,8 @@ export interface ModelFileEntry {
   readonly signer?: string;
   readonly hasTorrentSeed: boolean;
   readonly fromLiveBoard?: boolean;
+  /** Manifest has no separate payload session, so /media/<sig> has nothing to stream. */
+  readonly noMediaPayload?: boolean;
 }
 
 export interface ModelRepo {
@@ -52,10 +55,8 @@ export interface ModelRepo {
   readonly architecture: string;
   readonly runtimeEngine: string;
   readonly browserRunnable: boolean;
-  readonly weightsDeepLink?: string;
   readonly deviceTier: "phone-desktop" | "desktop-recommended";
   readonly verified: boolean;
-  readonly likes: number;
   readonly apps: readonly RuntimeAppId[];
   readonly tags: readonly string[];
   readonly files: readonly ModelFileEntry[];
@@ -83,7 +84,10 @@ export interface RawBoardArchiveRow {
   readonly blockTime: number | null;
   readonly signer?: string;
   readonly hasPieces: boolean;
+  readonly hasSourceSig: boolean;
 }
+
+export type DatasetOrigin = "curated" | "live-board";
 
 export interface OnChainDataset {
   readonly id: string;
@@ -92,14 +96,13 @@ export interface OnChainDataset {
   readonly repoId: string;
   readonly category: string;
   readonly chain: ChainId;
-  readonly fileCount: number;
-  readonly totalBytes: number;
   readonly summary: string;
-  readonly sourceSig: string;
-  readonly manifestSig?: string;
-  readonly sha256: string;
-  readonly verified: boolean;
   readonly license: string;
+  readonly origin: DatasetOrigin;
+  readonly files: readonly ModelFileEntry[];
+  readonly totalBytes: number;
+  readonly updatedAt: number | null;
+  readonly verified: boolean;
 }
 
 export interface OnChainSpace {
@@ -110,12 +113,10 @@ export interface OnChainSpace {
   readonly tagline: string;
   readonly description: string;
   readonly url: string;
-  readonly repoUrl?: string;
   readonly runtime: string;
   readonly chainLabel: string;
-  readonly status: "Running on IQ" | "Live Infrastructure";
+  readonly status: "Running" | "Infrastructure";
   readonly accentColor: string;
-  readonly badgeEmoji: string;
   readonly highlights: readonly string[];
 }
 
@@ -128,7 +129,7 @@ export interface CatalogFilterState {
   readonly app: RuntimeAppId | null;
   readonly license: string | null;
   readonly browserRunnableOnly: boolean;
-  readonly weightsReadyOnly: boolean;
+  readonly torrentOnly: boolean;
   readonly verifiedOnly: boolean;
   readonly maxParamsMillions: number;
   readonly sort: SortOption;

@@ -1,15 +1,26 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { TASK_ORDER, VERIFIED_MODEL_REPOS } from "./data/verified-catalog.ts";
+import { buildDatasetCatalog } from "./lib/datasets.ts";
 import { DEFAULT_FILTERS, filterAndSortRepos } from "./lib/filters.ts";
 import { fetchLiveOnChainCatalog } from "./lib/gateway.ts";
 import { buildGroupedModelCatalog } from "./lib/grouping.ts";
-import { DEFAULT_GATEWAY } from "./lib/links.ts";
+import { DEFAULT_GATEWAY, INSCRIBE_CODES_URL, IQ_LABS_URL } from "./lib/links.ts";
+import {
+  buildRouteSearch,
+  buildRouteTitle,
+  HOME_ROUTE,
+  parseRoute,
+  routesEqual,
+  type AppRoute,
+} from "./lib/routing.ts";
 import type {
   CatalogFilterState,
   ChainId,
   LiveSyncStatus,
   ModelRepo,
+  OnChainDataset,
   RawBoardArchiveRow,
+  RepoTab,
   TaskId,
   TopNavSection,
 } from "./types.ts";
@@ -20,6 +31,7 @@ import { ModelRepoView } from "./components/ModelRepoView.tsx";
 import { NewModelModal } from "./components/NewModelModal.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { SpacesView } from "./components/SpacesView.tsx";
+import { ToastProvider } from "./components/Toast.tsx";
 
 const LIKES_STORAGE_KEY = "iq-hub-liked-repos-v1";
 const THEME_STORAGE_KEY = "iq-hub-color-scheme";
@@ -48,11 +60,18 @@ function readInitialLikes(): Set<string> {
   return new Set();
 }
 
-export function App() {
+function readWindowRoute(): AppRoute {
+  if (typeof window === "undefined") return HOME_ROUTE;
+  return parseRoute(window.location.search, window.location.hash);
+}
+
+function AppInner() {
   const [theme, setTheme] = useState<"dark" | "light">(readInitialTheme);
-  const [activeNav, setActiveNav] = useState<TopNavSection>("models");
-  const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
-  const [filters, setFilters] = useState<CatalogFilterState>(DEFAULT_FILTERS);
+  const [route, setRoute] = useState<AppRoute>(readWindowRoute);
+  const [filters, setFilters] = useState<CatalogFilterState>(() => ({
+    ...DEFAULT_FILTERS,
+    query: readWindowRoute().search,
+  }));
   const [liveRows, setLiveRows] = useState<readonly RawBoardArchiveRow[]>([]);
   const [likedRepos, setLikedRepos] = useState<Set<string>>(readInitialLikes);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
@@ -67,6 +86,34 @@ export function App() {
     lastSyncedAt: null,
     message: "Syncing live IQ index from gateway.solanainternet.com...",
   });
+
+  const routeRef = useRef(route);
+  routeRef.current = route;
+
+  const commitRoute = useCallback((next: AppRoute, mode: "push" | "replace" = "push") => {
+    setRoute(next);
+    if (typeof window === "undefined") return;
+    const nextSearch = buildRouteSearch(next);
+    const nextUrl = `${window.location.pathname}${nextSearch}`;
+    if (!routesEqual(routeRef.current, next) || window.location.search !== nextSearch || window.location.hash) {
+      if (mode === "replace") window.history.replaceState(null, "", nextUrl);
+      else window.history.pushState(null, "", nextUrl);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const parsed = parseRoute(window.location.search, window.location.hash);
+      setRoute(parsed);
+      setFilters((prev) => (prev.query === parsed.search ? prev : { ...prev, query: parsed.search }));
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    document.title = buildRouteTitle(route);
+  }, [route]);
 
   useEffect(() => {
     const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
@@ -107,7 +154,7 @@ export function App() {
           solanaRowCount: 0,
           bscRowCount: 0,
           lastSyncedAt: Date.now(),
-          message: `Verified Solana IQ snapshot ready (${VERIFIED_MODEL_REPOS.length} grouped repos · gateway offline)`,
+          message: `Verified Solana IQ snapshot ready (${VERIFIED_MODEL_REPOS.length} repos · gateway offline)`,
         });
       }
     } catch {
@@ -118,7 +165,7 @@ export function App() {
         solanaRowCount: 0,
         bscRowCount: 0,
         lastSyncedAt: Date.now(),
-        message: `Verified Solana IQ snapshot ready (${VERIFIED_MODEL_REPOS.length} grouped repos)`,
+        message: `Verified Solana IQ snapshot ready (${VERIFIED_MODEL_REPOS.length} repos)`,
       });
     }
   }, []);
@@ -130,12 +177,27 @@ export function App() {
   }, [syncLiveCatalog]);
 
   const allRepos = useMemo(() => buildGroupedModelCatalog(liveRows), [liveRows]);
+  const allDatasets = useMemo(() => buildDatasetCatalog(liveRows), [liveRows]);
 
-  const visibleRepos = useMemo(() => filterAndSortRepos(allRepos, filters), [allRepos, filters]);
+  const visibleRepos = useMemo(
+    () => filterAndSortRepos(allRepos, filters, likedRepos),
+    [allRepos, filters, likedRepos],
+  );
 
   const selectedRepo = useMemo(
-    () => (selectedRepoId ? allRepos.find((r) => r.repoId === selectedRepoId) ?? null : null),
-    [allRepos, selectedRepoId],
+    () =>
+      route.view === "models" && route.repoId
+        ? allRepos.find((r) => r.repoId === route.repoId) ?? null
+        : null,
+    [allRepos, route.view, route.repoId],
+  );
+
+  const selectedDataset = useMemo(
+    () =>
+      route.view === "datasets" && route.repoId
+        ? allDatasets.find((d) => d.repoId === route.repoId) ?? null
+        : null,
+    [allDatasets, route.view, route.repoId],
   );
 
   const taskCounts = useMemo(() => {
@@ -152,13 +214,27 @@ export function App() {
     [allRepos],
   );
 
-  const updateFilters = useCallback((patch: Partial<CatalogFilterState>) => {
-    setFilters((prev) => ({ ...prev, ...patch }));
-  }, []);
+  const updateFilters = useCallback(
+    (patch: Partial<CatalogFilterState>) => {
+      setFilters((prev) => ({ ...prev, ...patch }));
+      if (patch.query !== undefined) {
+        const nextSearch = patch.query;
+        if (routeRef.current.repoId) {
+          commitRoute({ ...HOME_ROUTE, view: routeRef.current.view, search: nextSearch }, "push");
+        } else {
+          commitRoute({ ...routeRef.current, search: nextSearch }, "replace");
+        }
+      }
+    },
+    [commitRoute],
+  );
 
   const resetFilters = useCallback(() => {
     setFilters(DEFAULT_FILTERS);
-  }, []);
+    if (!routeRef.current.repoId && routeRef.current.search) {
+      commitRoute({ ...routeRef.current, search: "" }, "replace");
+    }
+  }, [commitRoute]);
 
   const toggleLike = useCallback((repoId: string) => {
     setLikedRepos((prev) => {
@@ -175,14 +251,32 @@ export function App() {
   }, []);
 
   const handleSelectNav = (section: TopNavSection) => {
-    setActiveNav(section);
-    setSelectedRepoId(null);
     setMobileFiltersOpen(false);
+    commitRoute({ ...HOME_ROUTE, view: section, search: filters.query }, "push");
+    window.scrollTo({ top: 0, behavior: "instant" });
   };
 
   const handleSelectRepo = (repo: ModelRepo) => {
-    setSelectedRepoId(repo.repoId);
-    setActiveNav("models");
+    commitRoute({ view: "models", repoId: repo.repoId, tab: "card", file: null, search: "" }, "push");
+    window.scrollTo({ top: 0, behavior: "instant" });
+  };
+
+  const handleRepoTabChange = (tab: RepoTab) => {
+    commitRoute(
+      { ...routeRef.current, tab, file: tab === "files" ? routeRef.current.file : null },
+      "push",
+    );
+  };
+
+  const handleSelectFile = (filename: string | null) => {
+    commitRoute(
+      { ...routeRef.current, tab: filename ? "files" : routeRef.current.tab, file: filename },
+      "push",
+    );
+  };
+
+  const handleSelectDataset = (dataset: OnChainDataset) => {
+    commitRoute({ view: "datasets", repoId: dataset.repoId, tab: "files", file: null, search: "" }, "push");
     window.scrollTo({ top: 0, behavior: "instant" });
   };
 
@@ -192,20 +286,25 @@ export function App() {
     setModalOpen(true);
   };
 
+  const missingRepoId =
+    route.repoId &&
+    ((route.view === "models" && !selectedRepo) || (route.view === "datasets" && !selectedDataset))
+      ? route.repoId
+      : null;
+
   return (
     <div className="app-shell">
       <Header
-        activeNav={activeNav}
+        activeNav={route.view}
         onSelectNav={handleSelectNav}
         searchQuery={filters.query}
-        onSearchChange={(value) => {
-          updateFilters({ query: value });
-          if (selectedRepoId) setSelectedRepoId(null);
-        }}
+        onSearchChange={(value) => updateFilters({ query: value })}
         chainFilter={filters.chain}
         onChainChange={(chain) => {
           updateFilters({ chain });
-          if (selectedRepoId) setSelectedRepoId(null);
+          if (route.repoId) {
+            commitRoute({ ...HOME_ROUTE, view: route.view, search: filters.query }, "push");
+          }
         }}
         theme={theme}
         onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
@@ -213,22 +312,46 @@ export function App() {
           openNewModelModal(filters.chain === "bsc" ? "bsc" : "solana", undefined)
         }
         onGoHome={() => {
-          setActiveNav("models");
-          setSelectedRepoId(null);
-          resetFilters();
+          setFilters(DEFAULT_FILTERS);
+          setMobileFiltersOpen(false);
+          commitRoute(HOME_ROUTE, "push");
         }}
       />
 
       <main className="app-main">
-        {activeNav === "models" && selectedRepo ? (
+        {missingRepoId ? (
+          <section className="section-container">
+            <div className="empty-catalog-card">
+              <h1 className="empty-catalog-title">Repository not found</h1>
+              <p className="empty-catalog-desc">
+                <code className="inline-mono">{missingRepoId}</code> is not in the currently indexed{" "}
+                {route.view === "datasets" ? "datasets" : "models"}.
+                {syncStatus.state === "syncing" ? " Still syncing live board rows..." : ""}
+              </p>
+              <div className="empty-catalog-actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => commitRoute({ ...HOME_ROUTE, view: route.view }, "push")}
+                >
+                  Back to {route.view === "datasets" ? "Datasets" : "Models"}
+                </button>
+              </div>
+            </div>
+          </section>
+        ) : route.view === "models" && selectedRepo ? (
           <ModelRepoView
             repo={selectedRepo}
+            activeTab={route.tab}
+            selectedFileName={route.file}
             isLiked={likedRepos.has(selectedRepo.repoId)}
+            onTabChange={handleRepoTabChange}
+            onSelectFile={handleSelectFile}
             onToggleLike={toggleLike}
-            onBack={() => setSelectedRepoId(null)}
+            onBack={() => commitRoute({ ...HOME_ROUTE, view: "models", search: filters.query }, "push")}
             onOpenUploadForRepo={(repo) => openNewModelModal(repo.chain, repo.repoId)}
           />
-        ) : activeNav === "models" ? (
+        ) : route.view === "models" ? (
           <div className="catalog-layout">
             <Sidebar
               filters={filters}
@@ -253,12 +376,44 @@ export function App() {
               onOpenNewModelForChain={(chain) => openNewModelModal(chain)}
             />
           </div>
-        ) : activeNav === "datasets" ? (
-          <DatasetsView query={filters.query} chainFilter={filters.chain} />
+        ) : route.view === "datasets" ? (
+          <DatasetsView
+            datasets={allDatasets}
+            selectedDataset={selectedDataset}
+            selectedFileName={route.file}
+            query={filters.query}
+            chainFilter={filters.chain}
+            onSelectDataset={handleSelectDataset}
+            onSelectFile={handleSelectFile}
+            onBack={() => commitRoute({ ...HOME_ROUTE, view: "datasets", search: filters.query }, "push")}
+            onResetFilters={resetFilters}
+            onOpenUpload={(chain, repoName) => openNewModelModal(chain, repoName)}
+          />
         ) : (
-          <SpacesView query={filters.query} />
+          <SpacesView query={filters.query} onResetSearch={resetFilters} />
         )}
       </main>
+
+      <footer className="site-footer">
+        <div className="site-footer-inner">
+          <span className="footer-brand">
+            <strong>IQ Face</strong> · Powered by IQ
+          </span>
+          <div className="footer-links">
+            <a href={`${IQ_LABS_URL}/`} target="_blank" rel="noopener noreferrer">
+              iqlabs.dev
+            </a>
+            <span className="meta-dot" aria-hidden="true">·</span>
+            <a href={`${INSCRIBE_CODES_URL}/`} target="_blank" rel="noopener noreferrer">
+              inscribe.codes
+            </a>
+            <span className="meta-dot" aria-hidden="true">·</span>
+            <a href={`${DEFAULT_GATEWAY}/health`} target="_blank" rel="noopener noreferrer">
+              gateway health
+            </a>
+          </div>
+        </div>
+      </footer>
 
       <NewModelModal
         open={modalOpen}
@@ -267,6 +422,14 @@ export function App() {
         onClose={() => setModalOpen(false)}
       />
     </div>
+  );
+}
+
+export function App() {
+  return (
+    <ToastProvider>
+      <AppInner />
+    </ToastProvider>
   );
 }
 

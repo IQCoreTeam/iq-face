@@ -1,31 +1,32 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { TASK_METADATA } from "../data/verified-catalog.ts";
+import { estimateSolanaIqCost } from "../lib/cost-estimator.ts";
+import { downloadOnChainFile } from "../lib/download.ts";
 import {
   BSC_DB_ROOT,
   BSC_IQ_CONTRACT,
   BSC_TABLE_NAME,
   buildBscAddressUrl,
   buildExplorerTxUrl,
-  buildForeverMagnetUrl,
   buildGatewayMediaUrl,
   buildGatewayTableUrl,
   buildGatewayViewUrl,
   buildSolscanAccountUrl,
-  buildTorrentWebSeedUrl,
   buildWebSeedMagnetUri,
-  buildWeightsRunUrl,
   DEFAULT_GATEWAY,
   FALLBACK_GATEWAY,
+  fileTorrentUrl,
   formatBytes,
   formatExactBytes,
   formatRelativeTime,
+  formatUtcDate,
   shortHash,
   SOLANA_BOARD_PDA,
 } from "../lib/links.ts";
-import { estimateSolanaIqCost } from "../lib/cost-estimator.ts";
+import { buildShareUrl } from "../lib/routing.ts";
 import type { ModelFileEntry, ModelRepo, RepoTab } from "../types.ts";
+import { FileInspector } from "./FileInspector.tsx";
 import {
-  BoltIcon,
   BranchIcon,
   CheckIcon,
   CopyIcon,
@@ -33,16 +34,22 @@ import {
   ExternalLinkIcon,
   FileIcon,
   HeartIcon,
+  LinkIcon,
   OrgAvatar,
   PlusIcon,
   SearchIcon,
   ShieldCheckIcon,
   TaskIcon,
 } from "./Icons.tsx";
+import { useCopyState, useToast } from "./Toast.tsx";
 
 interface ModelRepoViewProps {
   readonly repo: ModelRepo;
+  readonly activeTab: RepoTab;
+  readonly selectedFileName: string | null;
   readonly isLiked: boolean;
+  readonly onTabChange: (tab: RepoTab) => void;
+  readonly onSelectFile: (filename: string | null) => void;
   readonly onToggleLike: (repoId: string) => void;
   readonly onBack: () => void;
   readonly onOpenUploadForRepo: (repo: ModelRepo) => void;
@@ -56,57 +63,70 @@ const REPO_TABS: readonly { id: RepoTab; label: string }[] = [
 
 export function ModelRepoView({
   repo,
+  activeTab,
+  selectedFileName,
   isLiked,
+  onTabChange,
+  onSelectFile,
   onToggleLike,
   onBack,
   onOpenUploadForRepo,
 }: ModelRepoViewProps) {
-  const [activeTab, setActiveTab] = useState<RepoTab>("card");
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [fileFilter, setFileFilter] = useState("");
-  const [snippetTab, setSnippetTab] = useState<"js" | "curl" | "torrent">("js");
+  const [snippetTab, setSnippetTab] = useState<"js" | "curl" | "torrent">("curl");
+  const [popoverTab, setPopoverTab] = useState<"curl" | "js" | "torrent">("curl");
   const [useModelOpen, setUseModelOpen] = useState(false);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const copyTimerRef = useRef<number | null>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const { notify } = useToast();
+  const { copiedKey, copy } = useCopyState();
 
   useEffect(() => {
-    setActiveTab("card");
     setFileFilter("");
     setUseModelOpen(false);
   }, [repo.id]);
 
   useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    if (!useModelOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setUseModelOpen(false);
     };
-  }, []);
+    const onPointerDown = (event: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(event.target as Node)) {
+        setUseModelOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("mousedown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [useModelOpen]);
 
-  const copyText = (key: string, text: string) => {
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(text).catch(() => {});
-    }
-    setCopiedKey(key);
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1800);
-  };
+  const inspectedFile = useMemo(
+    () => (selectedFileName ? repo.files.find((f) => f.filename === selectedFileName) ?? null : null),
+    [repo.files, selectedFileName],
+  );
 
   const taskMeta = TASK_METADATA[repo.task];
   const primaryFile: ModelFileEntry = repo.files[0]!;
   const primaryMediaUrl = buildGatewayMediaUrl(primaryFile.sourceSig, repo.chain);
-  const primaryTorrentFile =
-    repo.files.find((f) => Boolean(f.manifestSig && f.infoHash)) ??
-    repo.files.find((f) => Boolean(f.manifestSig)) ??
-    repo.files.find((f) => Boolean(f.infoHash)) ??
-    null;
+  const primaryTorrentFile = useMemo(
+    () => repo.files.find((f) => fileTorrentUrl(f) !== null) ?? null,
+    [repo.files],
+  );
+  const primaryTorrentUrl = primaryTorrentFile ? fileTorrentUrl(primaryTorrentFile) : null;
   const primaryMagnetUri = primaryTorrentFile ? buildWebSeedMagnetUri(primaryTorrentFile) : null;
-  const primaryTorrentUrl = primaryTorrentFile?.manifestSig
-    ? buildTorrentWebSeedUrl(primaryTorrentFile.manifestSig)
-    : primaryMagnetUri;
-  const weightsUrl = buildWeightsRunUrl(repo);
-  const solStorageEstimate = estimateSolanaIqCost(repo.totalBytes, {
-    fileCount: repo.files.length,
-    includeBurnerSetup: false,
-  });
+  const solStorageEstimate = useMemo(
+    () =>
+      estimateSolanaIqCost(
+        repo.files.map((f) => f.bytes),
+        { includeBurnerSetup: false, includePublisherFee: false },
+      ),
+    [repo.files],
+  );
 
   const filteredFiles = repo.files.filter((file) => {
     const q = fileFilter.trim().toLowerCase();
@@ -118,7 +138,7 @@ export function ModelRepoView({
     );
   });
 
-  const jsSnippet = `// Stream permanently inscribed weights directly from Solana IQ Gateway
+  const jsSnippet = `// Fetch and verify ${primaryFile.filename} directly from the IQ Gateway
 const WEIGHTS_URL = "${primaryMediaUrl}";
 const EXPECTED_SHA256 = "${primaryFile.sha256}";
 
@@ -126,7 +146,6 @@ const res = await fetch(WEIGHTS_URL);
 if (!res.ok) throw new Error(\`Gateway HTTP \${res.status}\`);
 const bytes = new Uint8Array(await res.arrayBuffer());
 
-// Verify cryptographic SHA-256 digest before running inference
 const digestBuf = await crypto.subtle.digest("SHA-256", bytes);
 const digestHex = [...new Uint8Array(digestBuf)]
   .map((b) => b.toString(16).padStart(2, "0"))
@@ -134,28 +153,63 @@ const digestHex = [...new Uint8Array(digestBuf)]
 if (digestHex !== EXPECTED_SHA256) throw new Error("SHA-256 mismatch");
 console.log("Verified", "${primaryFile.filename}", bytes.byteLength, "bytes");`;
 
-  const curlSnippet = `# Direct HTTP byte-range download from IQ Gateway (no API key required)
+  const curlSnippet = `# Direct HTTP Range download from IQ Gateway
 curl -L -o "${primaryFile.filename}" \\
   "${primaryMediaUrl}"
 
-# Verify SHA-256 integrity
+# Verify SHA-256
 echo "${primaryFile.sha256}  ${primaryFile.filename}" | shasum -a 256 -c`;
 
-  const torrentSnippet = primaryTorrentFile?.manifestSig && primaryMagnetUri
-    ? `# Download BitTorrent v1 .torrent with permanent IQ HTTP WebSeed
+  const torrentSnippet =
+    primaryTorrentFile && primaryTorrentUrl && primaryMagnetUri
+      ? `# Download BitTorrent v1 .torrent with IQ Gateway HTTP WebSeed
 curl -L -o "${primaryTorrentFile.filename}.torrent" \\
-  "${buildTorrentWebSeedUrl(primaryTorrentFile.manifestSig)}"
+  "${primaryTorrentUrl}"
 
-# Or open WebSeed magnet directly in aria2c / Transmission / qBittorrent
+# Or pull directly in aria2c / qBittorrent / Transmission
 aria2c "${primaryMagnetUri}"`
-    : primaryMagnetUri
-      ? `# Open WebSeed magnet link pointing directly to IQ Gateway
-aria2c "${primaryMagnetUri}"`
-      : `# Direct multi-connection HTTP Range download from IQ Gateway
+      : `# Multi-connection HTTP Range download from IQ Gateway
 aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
 
   const activeSnippet =
     snippetTab === "js" ? jsSnippet : snippetTab === "curl" ? curlSnippet : torrentSnippet;
+  const activePopoverSnippet =
+    popoverTab === "js" ? jsSnippet : popoverTab === "curl" ? curlSnippet : torrentSnippet;
+
+  const shareUrl =
+    typeof window !== "undefined"
+      ? buildShareUrl(
+          { view: "models", repoId: repo.repoId, tab: activeTab, file: selectedFileName, search: "" },
+          window.location.href,
+        )
+      : "";
+
+  const handleDownloadFile = async (file: ModelFileEntry) => {
+    setDownloadingId(file.id);
+    try {
+      const outcome = await downloadOnChainFile(file);
+      if (outcome.kind === "saved") {
+        notify(
+          outcome.verified ? `Saved ${file.filename} (SHA-256 verified)` : `Saved ${file.filename}, SHA-256 mismatch`,
+          outcome.verified ? "success" : "error",
+        );
+      } else {
+        notify(`Opened gateway stream for ${file.filename}`, "info");
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : "Download failed", "error");
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  const handlePrimaryDownload = () => {
+    if (repo.files.length === 1) {
+      void handleDownloadFile(primaryFile);
+    } else {
+      onTabChange("files");
+    }
+  };
 
   const handleTabKeyDown = (event: React.KeyboardEvent, index: number) => {
     let nextIndex: number | null = null;
@@ -166,7 +220,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
     if (nextIndex !== null) {
       event.preventDefault();
       const targetTab = REPO_TABS[nextIndex]!;
-      setActiveTab(targetTab.id);
+      onTabChange(targetTab.id);
       tabRefs.current[nextIndex]?.focus();
     }
   };
@@ -183,7 +237,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
 
           <div className="repo-title-row">
             <div className="repo-identity">
-              <OrgAvatar org={repo.org} size={22} />
+              <OrgAvatar org={repo.org} size={24} />
               <h1 className="repo-h1">
                 <span className="repo-org">{repo.org}</span>
                 <span className="repo-slash">/</span>
@@ -192,7 +246,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
               <button
                 type="button"
                 className="icon-copy-btn"
-                onClick={() => copyText("repo-id", repo.repoId)}
+                onClick={() => void copy("repo-id", repo.repoId, "repository ID")}
                 aria-label="Copy repository ID"
                 title="Copy repository ID"
               >
@@ -203,13 +257,21 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
             <div className="repo-header-pills">
               <button
                 type="button"
+                className="repo-action-btn"
+                onClick={() => void copy("repo-link", shareUrl, "shareable link")}
+              >
+                {copiedKey === "repo-link" ? <CheckIcon size={13} /> : <LinkIcon size={13} />}
+                <span>{copiedKey === "repo-link" ? "Copied link" : "Copy link"}</span>
+              </button>
+
+              <button
+                type="button"
                 className={`repo-like-btn${isLiked ? " is-liked" : ""}`}
                 aria-pressed={isLiked}
                 onClick={() => onToggleLike(repo.repoId)}
               >
                 <HeartIcon size={13} filled={isLiked} />
-                <span>Like</span>
-                <span className="repo-like-count">{repo.likes + (isLiked ? 1 : 0)}</span>
+                <span>{isLiked ? "Liked" : "Like"}</span>
               </button>
 
               <span className={`repo-chain-pill chain-${repo.chain}`}>
@@ -263,7 +325,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                     tabIndex={selected ? 0 : -1}
                     aria-selected={selected}
                     className={`repo-tab-btn${selected ? " is-selected" : ""}`}
-                    onClick={() => setActiveTab(tab.id)}
+                    onClick={() => onTabChange(tab.id)}
                     onKeyDown={(e) => handleTabKeyDown(e, idx)}
                   >
                     <span>{tab.label}</span>
@@ -279,31 +341,34 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
             </div>
 
             <div className="repo-actions-group">
-              {repo.browserRunnable && (
-                <a
-                  href={weightsUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="repo-run-cta"
-                >
-                  <BoltIcon size={14} />
-                  <span>Run in Browser</span>
-                  <ExternalLinkIcon size={12} />
-                </a>
-              )}
+              <button
+                type="button"
+                className="repo-run-cta"
+                onClick={handlePrimaryDownload}
+                disabled={downloadingId === primaryFile.id}
+              >
+                <DownloadIcon size={14} />
+                <span>
+                  {downloadingId === primaryFile.id
+                    ? "Downloading..."
+                    : repo.files.length === 1
+                      ? "Download weights"
+                      : `Files (${repo.files.length})`}
+                </span>
+              </button>
 
               {primaryTorrentUrl && (
                 <button
                   type="button"
                   className="repo-action-btn"
-                  onClick={() => copyText("torrent-link", primaryTorrentUrl)}
+                  onClick={() => void copy("torrent-link", primaryTorrentUrl, ".torrent link")}
                 >
                   {copiedKey === "torrent-link" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
                   <span>{copiedKey === "torrent-link" ? "Copied .torrent" : "Copy .torrent"}</span>
                 </button>
               )}
 
-              <div className="use-model-wrap">
+              <div className="use-model-wrap" ref={popoverRef}>
                 <button
                   type="button"
                   className="repo-action-btn"
@@ -314,9 +379,9 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                   <span aria-hidden="true">▾</span>
                 </button>
                 {useModelOpen && (
-                  <div className="use-model-popover">
+                  <div className="use-model-popover" role="dialog" aria-label={`Use ${repo.name}`}>
                     <div className="use-model-header">
-                      <strong>Stream {repo.name}</strong>
+                      <strong>Fetch {repo.name}</strong>
                       <button
                         type="button"
                         className="popover-close-btn"
@@ -325,32 +390,45 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                         Close
                       </button>
                     </div>
-                    <p className="use-model-sub">
-                      Copy a direct gateway download command or open in weights.sol:
-                    </p>
-                    <pre className="mini-code-block">{`curl -L -o "${primaryFile.filename}" "${primaryMediaUrl}"`}</pre>
+                    <div className="popover-tabs" role="tablist" aria-label="Snippet format">
+                      {(
+                        [
+                          { id: "curl", label: "curl" },
+                          { id: "js", label: "JS fetch" },
+                          { id: "torrent", label: "aria2c / WebSeed" },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={popoverTab === tab.id}
+                          className={`snippet-tab-btn${popoverTab === tab.id ? " is-active" : ""}`}
+                          onClick={() => setPopoverTab(tab.id)}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+                    <pre className="mini-code-block">{activePopoverSnippet}</pre>
                     <div className="use-model-actions">
                       <button
                         type="button"
                         className="btn-secondary btn-sm"
-                        onClick={() =>
-                          copyText(
-                            "popover-curl",
-                            `curl -L -o "${primaryFile.filename}" "${primaryMediaUrl}"`,
-                          )
-                        }
+                        onClick={() => void copy(`popover-${popoverTab}`, activePopoverSnippet, `${popoverTab} snippet`)}
                       >
-                        {copiedKey === "popover-curl" ? "Copied curl" : "Copy curl"}
+                        {copiedKey === `popover-${popoverTab}` ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
+                        <span>{copiedKey === `popover-${popoverTab}` ? "Copied" : "Copy snippet"}</span>
                       </button>
                       <button
                         type="button"
                         className="btn-secondary btn-sm"
                         onClick={() => {
                           setUseModelOpen(false);
-                          setActiveTab("files");
+                          onTabChange("files");
                         }}
                       >
-                        Browse all {repo.files.length} files
+                        Browse {repo.files.length} {repo.files.length === 1 ? "file" : "files"}
                       </button>
                     </div>
                   </div>
@@ -372,11 +450,11 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
               <div className="repo-notice-banner">
                 <ShieldCheckIcon size={15} />
                 <span>
-                  Permanently inscribed on{" "}
+                  Stored on{" "}
                   <strong>{repo.chain === "solana" ? "Solana Mainnet" : "BNB Smart Chain"}</strong>{" "}
                   via IQ Code-In. Indexed on board PDA{" "}
                   <code className="inline-mono">{shortHash(SOLANA_BOARD_PDA, 8, 6)}</code> and
-                  streamed over HTTP Range from{" "}
+                  served over HTTP Range from{" "}
                   <code className="inline-mono">gateway.solanainternet.com</code>.
                 </span>
               </div>
@@ -405,7 +483,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                     <span className="readme-stat-val mono-text">{formatBytes(repo.totalBytes)}</span>
                   </div>
                   <div className="readme-stat">
-                    <span className="readme-stat-label">Grouped Files</span>
+                    <span className="readme-stat-label">Files</span>
                     <span className="readme-stat-val mono-text">{repo.files.length}</span>
                   </div>
                 </div>
@@ -422,7 +500,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
               </section>
 
               <section className="readme-section">
-                <h2>Architecture & Storage Specification</h2>
+                <h2>Specification</h2>
                 <div className="spec-kv-grid">
                   <div className="spec-kv">
                     <span className="spec-k">Task</span>
@@ -433,21 +511,21 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                     <span className="spec-v">{repo.architecture}</span>
                   </div>
                   <div className="spec-kv">
-                    <span className="spec-k">Browser Runtime</span>
+                    <span className="spec-k">Runtime</span>
                     <span className="spec-v">{repo.runtimeEngine}</span>
                   </div>
                   <div className="spec-kv">
-                    <span className="spec-k">Device Compatibility</span>
+                    <span className="spec-k">Device Tier</span>
                     <span className="spec-v">
                       {repo.deviceTier === "phone-desktop"
-                        ? "Phone + Desktop (Mobile safe)"
-                        : "Desktop browser recommended"}
+                        ? "Phone + Desktop"
+                        : "Desktop recommended"}
                     </span>
                   </div>
                   <div className="spec-kv">
-                    <span className="spec-k">Storage Layer</span>
-                    <span className="spec-v">
-                      IQ Code-In txv1 ({solStorageEstimate.chunkCount.toLocaleString("en-US")} chunks)
+                    <span className="spec-k">Storage Chunks</span>
+                    <span className="spec-v mono-text">
+                      {solStorageEstimate.chunkCount.toLocaleString("en-US")} txv1 chunks
                     </span>
                   </div>
                   <div className="spec-kv">
@@ -459,13 +537,13 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
 
               <section className="readme-section">
                 <div className="snippet-header">
-                  <h2>Quick Start Usage</h2>
+                  <h2>Quick Start</h2>
                   <div className="snippet-tabs" role="tablist" aria-label="Code snippet format">
                     {(
                       [
-                        { id: "js", label: "JavaScript" },
                         { id: "curl", label: "curl" },
-                        { id: "torrent", label: ".torrent WebSeed" },
+                        { id: "js", label: "JavaScript" },
+                        { id: "torrent", label: "aria2c / WebSeed" },
                       ] as const
                     ).map((item) => (
                       <button
@@ -494,7 +572,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                     <button
                       type="button"
                       className="code-copy-btn"
-                      onClick={() => copyText(`snippet-${snippetTab}`, activeSnippet)}
+                      onClick={() => void copy(`snippet-${snippetTab}`, activeSnippet, `${snippetTab} snippet`)}
                     >
                       {copiedKey === `snippet-${snippetTab}` ? (
                         <>
@@ -518,43 +596,41 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
 
             <aside className="repo-sidebar" aria-label="Model metadata and runtime">
               <div className="repo-side-card">
-                <div className="side-card-head">
+                <div className="side-muted-label">On-chain record</div>
+                <div className="side-big-stat mono-text">{formatBytes(repo.totalBytes)}</div>
+                <dl className="side-facts-dl">
                   <div>
-                    <div className="side-muted-label">On-chain availability</div>
-                    <div className="side-big-stat">100% Permanent</div>
+                    <dt>Exact bytes</dt>
+                    <dd className="mono-text">{formatExactBytes(repo.totalBytes)}</dd>
                   </div>
-                  <svg
-                    width="96"
-                    height="32"
-                    viewBox="0 0 96 32"
-                    fill="none"
-                    aria-hidden="true"
-                    className="sparkline-svg"
-                  >
-                    <path
-                      d="M2 24 L14 20 L24 22 L38 14 L50 16 L62 10 L74 12 L84 6 L94 8"
-                      stroke="#818cf8"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </div>
-                <p className="side-card-caption">
-                  Immutable ledger storage with zero monthly hosting fees. Verified by SHA-256 on
-                  every client stream.
-                </p>
+                  <div>
+                    <dt>Artifacts</dt>
+                    <dd className="mono-text">
+                      {repo.files.length} {repo.files.length === 1 ? "file" : "files"} ({solStorageEstimate.chunkCount.toLocaleString("en-US")} chunks)
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Last block</dt>
+                    <dd className="mono-text">{formatUtcDate(repo.updatedAt)}</dd>
+                  </div>
+                </dl>
+                <button
+                  type="button"
+                  className="side-inline-link-btn"
+                  onClick={() => onTabChange("proof")}
+                >
+                  ↗ Inspect on-chain proofs
+                </button>
               </div>
 
               <div className="repo-side-card">
                 <h3 className="side-card-title">
-                  <span className="side-title-icon">◇</span>
                   <span>{repo.format} Weights</span>
                 </h3>
                 <div className="side-pill-grid">
                   <div className="side-metric-pill">
-                    <span className="side-metric-k">Model size</span>
-                    <span className="side-metric-v mono-text">{repo.paramLabel} params</span>
+                    <span className="side-metric-k">Parameters</span>
+                    <span className="side-metric-v mono-text">{repo.paramLabel}</span>
                   </div>
                   <div className="side-metric-pill">
                     <span className="side-metric-k">Tensor type</span>
@@ -568,41 +644,35 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                 <button
                   type="button"
                   className="side-inline-link-btn"
-                  onClick={() => setActiveTab("files")}
+                  onClick={() => onTabChange("files")}
                 >
-                  ↗ Files info ({repo.files.length} {repo.files.length === 1 ? "file" : "files"})
+                  ↗ Files and versions ({repo.files.length})
                 </button>
               </div>
 
               <div className="repo-side-card">
-                <div className="side-title-row">
-                  <h3 className="side-card-title">
-                    <BoltIcon size={14} />
-                    <span>In-Browser Runtime</span>
-                  </h3>
-                  <span className="side-live-badge">LIVE</span>
-                </div>
+                <h3 className="side-card-title">
+                  <span>Local Runtime</span>
+                </h3>
                 <div className="side-runtime-task">
                   <TaskIcon task={repo.task} />
                   <span>{repo.taskLabel}</span>
                 </div>
                 <p className="side-card-caption">{repo.runtimeEngine}</p>
-                {repo.browserRunnable ? (
-                  <a
-                    href={weightsUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="side-weights-cta"
-                  >
-                    <BoltIcon size={14} />
-                    <span>Launch on weights.sol</span>
-                    <ExternalLinkIcon size={12} />
-                  </a>
-                ) : (
-                  <div className="side-muted-box">
-                    Stream via IQ Gateway or WebSeed .torrent for local execution.
-                  </div>
-                )}
+                <div className="side-runtime-pills">
+                  {repo.apps.map((app) => (
+                    <span key={app} className="file-role-tag">
+                      {app}
+                    </span>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm side-full-btn"
+                  onClick={() => setUseModelOpen(true)}
+                >
+                  Copy fetch / verify command
+                </button>
               </div>
 
               <div className="repo-side-card">
@@ -616,8 +686,8 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                         type="button"
                         className="model-tree-btn"
                         onClick={() => {
-                          setFileFilter(file.filename);
-                          setActiveTab("files");
+                          onTabChange("files");
+                          onSelectFile(file.filename);
                         }}
                       >
                         <span className="tree-branch-name">{file.role}</span>
@@ -644,7 +714,6 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                 <span className="branch-pill">
                   <BranchIcon size={13} />
                   <span>main</span>
-                  <span aria-hidden="true">▾</span>
                 </span>
                 <span className="files-repo-crumb mono-text">{repo.name}</span>
                 <span className="files-size-pill mono-text">{formatBytes(repo.totalBytes)}</span>
@@ -669,7 +738,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                   onClick={() => onOpenUploadForRepo(repo)}
                 >
                   <PlusIcon size={13} />
-                  <span>Upload file</span>
+                  <span>Add file</span>
                 </button>
               </div>
             </div>
@@ -682,8 +751,8 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                     {repo.signer ? shortHash(repo.signer, 6, 4) : repo.org}
                   </span>
                   <span className="commit-message">
-                    Inscribed verified IQ Code-In v7 weights ({repo.files.length}{" "}
-                    {repo.files.length === 1 ? "file" : "files"})
+                    IQ Code-In v7 index ({repo.files.length}{" "}
+                    {repo.files.length === 1 ? "file" : "files"}). Click any file to inspect or verify SHA-256 live.
                   </span>
                   <a
                     href={buildExplorerTxUrl(primaryFile.sourceSig, repo.chain)}
@@ -713,31 +782,27 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                       <th scope="col">File</th>
                       <th scope="col">Size</th>
                       <th scope="col">Storage</th>
-                      <th scope="col">SHA-256 & Actions</th>
+                      <th scope="col">SHA-256 &amp; Actions</th>
                     </tr>
                   </thead>
                   <tbody>
                     {filteredFiles.map((file) => {
-                      const mediaUrl = buildGatewayMediaUrl(file.sourceSig, file.chain);
                       const explorerUrl = buildExplorerTxUrl(file.sourceSig, file.chain);
-                      const torrentUrl = file.manifestSig
-                        ? buildTorrentWebSeedUrl(file.manifestSig)
-                        : null;
-                      const magnetUri = buildWebSeedMagnetUri(file);
+                      const torrentUrl = fileTorrentUrl(file);
+                      const isRowDownloading = downloadingId === file.id;
 
                       return (
-                        <tr key={file.id}>
+                        <tr key={file.id} className="file-row-clickable">
                           <th scope="row" className="file-name-cell">
                             <div className="file-name-wrap">
                               <FileIcon size={14} />
-                              <a
-                                href={mediaUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="file-name-link mono-text"
+                              <button
+                                type="button"
+                                className="file-name-btn mono-text"
+                                onClick={() => onSelectFile(file.filename)}
                               >
                                 {file.filename}
-                              </a>
+                              </button>
                               <span className="file-role-tag">{file.role}</span>
                             </div>
                           </th>
@@ -750,7 +815,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                             </div>
                           </td>
                           <td className="file-storage-cell" data-label="Storage">
-                            <span className="iq-xet-badge" title="Stored permanently on IQ Code-In">
+                            <span className="iq-xet-badge" title="Stored on IQ Code-In">
                               IQ
                             </span>
                             <a
@@ -767,9 +832,19 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                             <div className="file-actions-row">
                               <button
                                 type="button"
+                                className="file-icon-action"
+                                onClick={() => onSelectFile(file.filename)}
+                                title="Inspect pointers and verify SHA-256 live"
+                              >
+                                <ShieldCheckIcon size={12} />
+                                <span>Inspect</span>
+                              </button>
+
+                              <button
+                                type="button"
                                 className="sha-copy-pill mono-text"
                                 title={`Copy SHA-256: ${file.sha256}`}
-                                onClick={() => copyText(`sha-${file.id}`, file.sha256)}
+                                onClick={() => void copy(`sha-${file.id}`, file.sha256, "SHA-256")}
                               >
                                 {copiedKey === `sha-${file.id}` ? (
                                   <>
@@ -784,39 +859,27 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                                 )}
                               </button>
 
-                              <a
-                                href={mediaUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
+                              <button
+                                type="button"
                                 className="file-icon-action"
-                                title="Direct IQ Gateway Download"
+                                onClick={() => void handleDownloadFile(file)}
+                                disabled={isRowDownloading}
+                                title="Download from IQ Gateway"
                               >
                                 <DownloadIcon size={13} />
-                                <span>Gateway</span>
-                              </a>
+                                <span>{isRowDownloading ? "Downloading..." : "Download"}</span>
+                              </button>
 
-                              {torrentUrl ? (
-                                <a
-                                  href={torrentUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="file-icon-action"
-                                  title="Download .torrent WebSeed file"
-                                >
-                                  <span>.torrent</span>
-                                </a>
-                              ) : magnetUri ? (
+                              {torrentUrl && (
                                 <button
                                   type="button"
                                   className="file-icon-action"
-                                  onClick={() => copyText(`mag-${file.id}`, magnetUri)}
-                                  title="Copy WebSeed magnet link"
+                                  onClick={() => void copy(`tor-${file.id}`, torrentUrl, ".torrent link")}
+                                  title="Copy .torrent WebSeed URL"
                                 >
-                                  <span>
-                                    {copiedKey === `mag-${file.id}` ? "Copied magnet" : "Magnet"}
-                                  </span>
+                                  <span>{copiedKey === `tor-${file.id}` ? "Copied .torrent" : "Copy .torrent"}</span>
                                 </button>
-                              ) : null}
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -837,7 +900,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
           >
             <div className="proof-grid">
               <section className="proof-card">
-                <h2 className="proof-card-title">On-Chain Registry & Gateway Pointers</h2>
+                <h2 className="proof-card-title">On-Chain Registry &amp; Gateway Pointers</h2>
                 <dl className="proof-dl">
                   <div className="proof-dl-row">
                     <dt>Network</dt>
@@ -878,19 +941,6 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                     <dd className="mono-text break-all">{FALLBACK_GATEWAY}</dd>
                   </div>
                   <div className="proof-dl-row">
-                    <dt>Forever Magnet Page</dt>
-                    <dd className="mono-text break-all">
-                      <a
-                        href={buildForeverMagnetUrl(repo.primaryManifestSig ?? repo.primarySourceSig)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="proof-link"
-                      >
-                        {buildForeverMagnetUrl(repo.primaryManifestSig ?? repo.primarySourceSig)}
-                      </a>
-                    </dd>
-                  </div>
-                  <div className="proof-dl-row">
                     <dt>BSC Multichain Contract</dt>
                     <dd className="mono-text break-all">
                       <a
@@ -908,7 +958,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
               </section>
 
               <section className="proof-card">
-                <h2 className="proof-card-title">Permanent Storage Breakdown</h2>
+                <h2 className="proof-card-title">Storage Summary</h2>
                 <div className="proof-stats-grid">
                   <div className="proof-stat-box">
                     <span className="proof-stat-label">Total Verified Bytes</span>
@@ -927,13 +977,13 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                     <span className="proof-stat-value mono-text">{repo.files.length} files</span>
                   </div>
                   <div className="proof-stat-box">
-                    <span className="proof-stat-label">Recurring Cloud Cost</span>
-                    <span className="proof-stat-value mono-text">$0 / month</span>
+                    <span className="proof-stat-label">Latest Block Time</span>
+                    <span className="proof-stat-value mono-text">{formatUtcDate(repo.updatedAt)}</span>
                   </div>
                 </div>
                 <p className="proof-footnote">
-                  Every file payload is reconstructed deterministically from validator history and
-                  checked against its SHA-256 digest before inference or torrent WebSeed export.
+                  Payloads reconstruct deterministically from validator history and can be checked
+                  against their SHA-256 digest live in this browser.
                 </p>
               </section>
             </div>
@@ -943,89 +993,112 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                 Per-File Cryptographic Proofs ({repo.files.length})
               </h2>
               <div className="proof-files-list">
-                {repo.files.map((file) => (
-                  <div key={file.id} className="proof-file-item">
-                    <div className="proof-file-head">
-                      <strong className="mono-text">{file.filename}</strong>
-                      <span className="mono-text">{formatExactBytes(file.bytes)}</span>
-                    </div>
-                    <div className="proof-file-kv">
-                      <span className="proof-label">Source Tx:</span>
-                      <a
-                        href={buildExplorerTxUrl(file.sourceSig, file.chain)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="proof-link mono-text break-all"
-                      >
-                        {file.sourceSig}
-                      </a>
-                    </div>
-                    {file.manifestSig && (
+                {repo.files.map((file) => {
+                  const torrentUrl = fileTorrentUrl(file);
+                  return (
+                    <div key={file.id} className="proof-file-item">
+                      <div className="proof-file-head">
+                        <strong className="mono-text">{file.filename}</strong>
+                        <span className="mono-text">{formatExactBytes(file.bytes)}</span>
+                      </div>
                       <div className="proof-file-kv">
-                        <span className="proof-label">v7 Manifest Tx:</span>
+                        <span className="proof-label">Source Tx:</span>
                         <a
-                          href={buildExplorerTxUrl(file.manifestSig, file.chain)}
+                          href={buildExplorerTxUrl(file.sourceSig, file.chain)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="proof-link mono-text break-all"
                         >
-                          {file.manifestSig}
+                          {file.sourceSig}
                         </a>
                       </div>
-                    )}
-                    <div className="proof-file-kv">
-                      <span className="proof-label">SHA-256:</span>
-                      <code className="mono-text break-all">{file.sha256}</code>
-                    </div>
-                    {file.infoHash && (
-                      <div className="proof-file-kv">
-                        <span className="proof-label">BT v1 InfoHash:</span>
-                        <code className="mono-text break-all">{file.infoHash}</code>
-                      </div>
-                    )}
-                    <div className="proof-file-links">
-                      <a
-                        href={buildGatewayMediaUrl(file.sourceSig, file.chain)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="btn-secondary btn-sm"
-                      >
-                        Gateway /media/
-                      </a>
-                      <a
-                        href={buildGatewayViewUrl(file.manifestSig ?? file.sourceSig, file.chain)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="btn-secondary btn-sm"
-                      >
-                        Gateway /view/
-                      </a>
-                      <a
-                        href={buildExplorerTxUrl(file.sourceSig, file.chain)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="btn-secondary btn-sm"
-                      >
-                        {file.chain === "solana" ? "Solscan Tx" : "BscScan Tx"}
-                      </a>
                       {file.manifestSig && (
+                        <div className="proof-file-kv">
+                          <span className="proof-label">v7 Manifest Tx:</span>
+                          <a
+                            href={buildExplorerTxUrl(file.manifestSig, file.chain)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="proof-link mono-text break-all"
+                          >
+                            {file.manifestSig}
+                          </a>
+                        </div>
+                      )}
+                      <div className="proof-file-kv">
+                        <span className="proof-label">SHA-256:</span>
+                        <code className="mono-text break-all">{file.sha256}</code>
+                      </div>
+                      {file.infoHash && (
+                        <div className="proof-file-kv">
+                          <span className="proof-label">BT v1 InfoHash:</span>
+                          <code className="mono-text break-all">{file.infoHash}</code>
+                        </div>
+                      )}
+                      <div className="proof-file-links">
+                        <button
+                          type="button"
+                          className="btn-secondary btn-sm"
+                          onClick={() => {
+                            onTabChange("files");
+                            onSelectFile(file.filename);
+                          }}
+                        >
+                          <ShieldCheckIcon size={12} />
+                          <span>Verify SHA-256 live</span>
+                        </button>
                         <a
-                          href={buildTorrentWebSeedUrl(file.manifestSig)}
+                          href={buildGatewayMediaUrl(file.sourceSig, file.chain)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="btn-secondary btn-sm"
                         >
-                          Download .torrent
+                          <span>Gateway /media/</span>
+                          <ExternalLinkIcon size={11} />
                         </a>
-                      )}
+                        <a
+                          href={buildGatewayViewUrl(file.manifestSig ?? file.sourceSig, file.chain)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn-secondary btn-sm"
+                        >
+                          <span>Gateway /view/</span>
+                          <ExternalLinkIcon size={11} />
+                        </a>
+                        <a
+                          href={buildExplorerTxUrl(file.sourceSig, file.chain)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn-secondary btn-sm"
+                        >
+                          <span>{file.chain === "solana" ? "Solscan Tx" : "BscScan Tx"}</span>
+                          <ExternalLinkIcon size={11} />
+                        </a>
+                        {torrentUrl && (
+                          <a
+                            href={torrentUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn-secondary btn-sm"
+                          >
+                            Download .torrent
+                          </a>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
           </div>
         )}
       </div>
+
+      <FileInspector
+        file={inspectedFile}
+        repoId={repo.repoId}
+        onClose={() => onSelectFile(null)}
+      />
     </div>
   );
 }

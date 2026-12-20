@@ -1,4 +1,5 @@
 import type { CatalogFilterState, ModelRepo } from "../types.ts";
+import { fileTorrentUrl } from "./links.ts";
 
 export const DEFAULT_FILTERS: CatalogFilterState = {
   query: "",
@@ -9,15 +10,16 @@ export const DEFAULT_FILTERS: CatalogFilterState = {
   app: null,
   license: null,
   browserRunnableOnly: false,
-  weightsReadyOnly: false,
+  torrentOnly: false,
   verifiedOnly: false,
   maxParamsMillions: 3000,
-  sort: "trending",
+  sort: "recent",
 };
 
 export function filterAndSortRepos(
   repos: readonly ModelRepo[],
   filters: CatalogFilterState,
+  likedRepoIds: ReadonlySet<string> = new Set(),
 ): ModelRepo[] {
   const q = filters.query.trim().toLowerCase();
 
@@ -29,7 +31,7 @@ export function filterAndSortRepos(
     if (filters.app && !repo.apps.includes(filters.app)) return false;
     if (filters.license && repo.license !== filters.license) return false;
     if (filters.browserRunnableOnly && !repo.browserRunnable) return false;
-    if (filters.weightsReadyOnly && !repo.apps.includes("weights.sol")) return false;
+    if (filters.torrentOnly && !repo.files.some((f) => fileTorrentUrl(f) !== null)) return false;
     if (filters.verifiedOnly && !repo.verified) return false;
     if (filters.maxParamsMillions < 3000 && repo.paramCountMillions > filters.maxParamsMillions) {
       return false;
@@ -60,17 +62,20 @@ export function filterAndSortRepos(
   const sorted = [...filtered];
   sorted.sort((a, b) => {
     switch (filters.sort) {
-      case "recent":
-        return (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || b.likes - a.likes;
+      case "liked":
+        return (
+          Number(likedRepoIds.has(b.repoId)) - Number(likedRepoIds.has(a.repoId)) ||
+          (b.updatedAt ?? 0) - (a.updatedAt ?? 0)
+        );
       case "largest":
         return b.totalBytes - a.totalBytes;
       case "smallest":
         return a.totalBytes - b.totalBytes;
       case "files":
         return b.files.length - a.files.length || b.totalBytes - a.totalBytes;
-      case "trending":
+      case "recent":
       default:
-        return b.likes - a.likes || (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+        return (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.repoId.localeCompare(b.repoId);
     }
   });
   return sorted;
@@ -86,7 +91,7 @@ export function countActiveFilters(filters: CatalogFilterState): number {
   if (filters.app) count++;
   if (filters.license) count++;
   if (filters.browserRunnableOnly) count++;
-  if (filters.weightsReadyOnly) count++;
+  if (filters.torrentOnly) count++;
   if (filters.verifiedOnly) count++;
   if (filters.maxParamsMillions < 3000) count++;
   return count;

@@ -93,6 +93,7 @@ export function parseSolanaGatewayRows(payload: unknown): RawBoardArchiveRow[] {
       blockTime: typeof rec.__blockTime === "number" ? rec.__blockTime : null,
       signer: typeof rec.__signer === "string" ? rec.__signer : undefined,
       hasPieces: Boolean(torrent && typeof torrent.pieces === "string" && torrent.pieces.length > 0),
+      hasSourceSig: isValidSolanaSig(body.sourceSig),
     });
   }
   return parsed;
@@ -149,6 +150,7 @@ export function parseBscGatewayRows(payload: unknown): RawBoardArchiveRow[] {
       blockTime: typeof rec.__blockTime === "number" ? rec.__blockTime : null,
       signer: typeof body.who === "string" ? body.who : undefined,
       hasPieces: Boolean(torrent && typeof torrent.pieces === "string" && torrent.pieces.length > 0),
+      hasSourceSig: isValidEvmTxHash(body.sourceTxHash),
     });
   }
   return parsed;

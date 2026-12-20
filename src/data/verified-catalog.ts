@@ -1,5 +1,4 @@
-import type { ModelFileEntry, ModelRepo, OnChainDataset, OnChainSpace, TaskId } from "../types.ts";
-import { FOREVER_MAGNET_URL, INSCRIBE_CODES_URL, WEIGHTS_SOL_URL } from "../lib/links.ts";
+import type { ModelFileEntry, ModelFormat, ModelRepo, RuntimeAppId, TaskId } from "../types.ts";
 
 export const TASK_METADATA: Record<
   TaskId,
@@ -66,8 +65,17 @@ export const TASK_ORDER: readonly TaskId[] = [
 
 const SIGNER_MAIN = "Axo6KLwdT9ecCMMT3DMQTh67xxoiGdpusJwZdVoGJGLW";
 
+export function deriveRuntimeApps(format: ModelFormat, browserRunnable: boolean): RuntimeAppId[] {
+  const apps: RuntimeAppId[] = [format === "GGUF" ? "llama.cpp" : "ONNX Runtime"];
+  if (browserRunnable) apps.push(format === "GGUF" ? "WASM" : "WebGPU");
+  return apps;
+}
+
 function buildRepo(
-  base: Omit<ModelRepo, "repoId" | "taskLabel" | "totalBytes" | "updatedAt" | "primarySourceSig" | "primaryManifestSig">,
+  base: Omit<
+    ModelRepo,
+    "repoId" | "taskLabel" | "totalBytes" | "updatedAt" | "primarySourceSig" | "primaryManifestSig" | "apps"
+  >,
 ): ModelRepo {
   const totalBytes = base.files.reduce((sum, f) => sum + f.bytes, 0);
   const blockTimes = base.files
@@ -78,6 +86,7 @@ function buildRepo(
     base.files.find((f) => Boolean(f.manifestSig)) ?? base.files[0];
   return {
     ...base,
+    apps: deriveRuntimeApps(base.format, base.browserRunnable),
     repoId: `${base.org}/${base.name}`,
     taskLabel: TASK_METADATA[base.task].label,
     totalBytes,
@@ -103,17 +112,14 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
     architecture: "Qwen3.5 Hybrid Transformer (Thinking Mode + 256K context)",
     runtimeEngine: "wllama WASM (llama.cpp in browser)",
     browserRunnable: true,
-    weightsDeepLink: `${WEIGHTS_SOL_URL}/?sig=5QB5JBdH5ydaYJZYFx453xgZ8nswq14xgEF1HqG4spyDaJtbusTPjk4HJNSkhEWEo87w6zWWfXFPJ9yXZDF8Ju9H`,
     deviceTier: "desktop-recommended",
     verified: true,
-    likes: 418,
-    apps: ["weights.sol", "Forever Magnet", "llama.cpp"],
     tags: ["qwen3.5", "gguf", "thinking", "uncensored", "256k-context", "solana-iq"],
     signer: SIGNER_MAIN,
     origin: "verified",
     modelCardNotes: [
       "Inscribed as a single permanent Solana IQ Code-In v1 session (1,270,809,024 bytes) with full SHA-256 verification.",
-      "Supports fast chat and structured Thinking mode directly inside weights.sol using multi-threaded wllama WASM.",
+      "Chat and Thinking mode run in the browser through llama.cpp compiled to WASM (wllama), multi-threaded.",
       "Streamable via HTTP Range requests from gateway.solanainternet.com or standard BitTorrent WebSeed clients.",
     ],
     files: [
@@ -150,18 +156,15 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
     architecture: "Flow-Matching LM + Mimi Neural Audio Codec (24 kHz, 12.5 Hz frames)",
     runtimeEngine: "ONNX Runtime Web (WASM SIMD, ~2.0x realtime)",
     browserRunnable: true,
-    weightsDeepLink: `${WEIGHTS_SOL_URL}/`,
     deviceTier: "phone-desktop",
     verified: true,
-    likes: 342,
-    apps: ["weights.sol", "Forever Magnet", "ONNX Runtime"],
     tags: ["voice-cloning", "tts", "mimi-codec", "onnx", "int8", "24khz", "solana-iq"],
     signer: SIGNER_MAIN,
     origin: "verified",
     modelCardNotes: [
       "Groups all 6 permanently inscribed Solana IQ components into one Hugging Face repository: Flow-LM Main, Mimi Encoder, Mimi Decoder, Text Conditioner, Flow Head, and Tokenizer metadata.",
-      "Clones any voice from a 5-second audio clip completely offline inside weights.sol with zero server calls.",
-      "All 3 primary ONNX shards carry Forever Magnet v7 WebSeed .torrent manifests alongside verified SHA-256 hashes.",
+      "Clones a voice from a 5-second reference clip fully offline with ONNX Runtime Web.",
+      "All 3 primary ONNX shards carry v7 WebSeed .torrent manifests alongside verified SHA-256 hashes.",
     ],
     files: [
       {
@@ -266,17 +269,14 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
     architecture: "Liquid LFM2-VL Hybrid Conv/Attention + SigLIP2 Vision Encoder",
     runtimeEngine: "ONNX Runtime Web (WebGPU / WASM)",
     browserRunnable: true,
-    weightsDeepLink: `${WEIGHTS_SOL_URL}/`,
     deviceTier: "desktop-recommended",
     verified: true,
-    likes: 289,
-    apps: ["weights.sol", "Forever Magnet", "ONNX Runtime"],
     tags: ["vision", "multimodal", "vlm", "siglip2", "liquid", "onnx", "q4", "solana-iq"],
     signer: SIGNER_MAIN,
     origin: "verified",
     modelCardNotes: [
       "Groups the complete 7-file LFM2-VL 450M ONNX pipeline: Q4 decoder weights, SigLIP2 vision encoder weights, FP16 token embeddings, ONNX graph definitions, and tokenizer.",
-      "Runs real-time camera inspection and image Q&A in-browser on weights.sol without sending frames to any API.",
+      "Camera inspection and image Q&A run in the browser without sending frames to any API.",
     ],
     files: [
       {
@@ -392,17 +392,14 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
     architecture: "SDXS 1-Step Distilled UNet + CLIP-L Text Encoder + AutoencoderKL VAE",
     runtimeEngine: "ONNX Runtime Web (WebGPU / WASM)",
     browserRunnable: true,
-    weightsDeepLink: `${WEIGHTS_SOL_URL}/`,
     deviceTier: "desktop-recommended",
     verified: true,
-    likes: 376,
-    apps: ["weights.sol", "Forever Magnet", "ONNX Runtime"],
     tags: ["diffusion", "text-to-image", "1-step", "sdxs", "vae", "onnx", "int8", "solana-iq"],
     signer: SIGNER_MAIN,
     origin: "verified",
     modelCardNotes: [
       "Bundles the full SDXS-512 DreamShaper INT8 diffusion stack including both the fast TAESD VAE decoder and the HD Full AutoencoderKL VAE decoder.",
-      "Generates 512x512 images in 1 denoising step completely client-side in weights.sol, optionally chaining into Real-ESRGAN 4x HD upscaling.",
+      "Generates 512x512 images in 1 denoising step client-side, optionally chained into Real-ESRGAN 4x upscaling.",
     ],
     files: [
       {
@@ -507,17 +504,14 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
     architecture: "T5-Base Text Encoder + 4-Codebook Transformer Decoder + EnCodec 32 kHz",
     runtimeEngine: "ONNX Runtime Web (WASM SIMD / WebGPU)",
     browserRunnable: true,
-    weightsDeepLink: `${WEIGHTS_SOL_URL}/`,
     deviceTier: "desktop-recommended",
     verified: true,
-    likes: 264,
-    apps: ["weights.sol", "Forever Magnet", "ONNX Runtime"],
     tags: ["music", "text-to-audio", "encodec", "32khz", "onnx", "q4", "solana-iq"],
     signer: SIGNER_MAIN,
     origin: "verified",
     modelCardNotes: [
       "Combines the 4 permanently inscribed ONNX weights for Meta MusicGen-Small 300M: Decoder (Q4), T5 Text Encoder (INT8), EnCodec 32 kHz Audio Decoder (INT8), and Unigram Tokenizer.",
-      "Generates 32 kHz stereo/mono audio tracks directly from text prompts inside weights.sol.",
+      "Generates 32 kHz audio from text prompts client-side.",
     ],
     files: [
       {
@@ -592,17 +586,14 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
     architecture: "Liquid LFM2 Hybrid Gated Short-Conv + Grouped-Query Attention",
     runtimeEngine: "wllama WASM (llama.cpp in browser)",
     browserRunnable: true,
-    weightsDeepLink: `${WEIGHTS_SOL_URL}/?sig=2BBysUe45Av3p3CgzpH59DQFz4BQ9hrL4G2Znk3Cc1VrsudcLq26u9mQcpFy8ABb2Wq8nPjctKxkc5VFcD42aFR6`,
     deviceTier: "phone-desktop",
     verified: true,
-    likes: 312,
-    apps: ["weights.sol", "Forever Magnet", "llama.cpp"],
     tags: ["lfm2", "liquid", "edge", "gguf", "q4_k_m", "mobile-safe", "solana-iq"],
     signer: SIGNER_MAIN,
     origin: "verified",
     modelCardNotes: [
       "Smallest verified text-generation model on Solana IQ (218.7 MiB), fitting comfortably inside mobile Safari and Chrome memory budgets.",
-      "Launches directly into weights.sol via ?sig= deep link with full SHA-256 verification before initialization.",
+      "Streams from the IQ gateway over HTTP Range with SHA-256 verification before initialization.",
     ],
     files: [
       {
@@ -638,17 +629,14 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
     architecture: "Qwen3.5 0.8B Hybrid Transformer (Thinking Mode)",
     runtimeEngine: "wllama WASM (llama.cpp in browser)",
     browserRunnable: true,
-    weightsDeepLink: `${WEIGHTS_SOL_URL}/?sig=3XMJhJnk5r53e33f8is93KPQyFaHxMQU3MiYA6GVGc9GAcDDSw93sBUBvwPsBGj884oNnGYHAHGZWtHvRykHDTjM`,
     deviceTier: "desktop-recommended",
     verified: true,
-    likes: 237,
-    apps: ["weights.sol", "Forever Magnet", "llama.cpp"],
     tags: ["qwen3.5", "gguf", "thinking", "uncensored", "q4_k_m", "solana-iq"],
     signer: SIGNER_MAIN,
     origin: "verified",
     modelCardNotes: [
       "Balances fast startup (503.1 MiB Q4_K_M) with strong instruction following and native chain-of-thought Thinking mode.",
-      "Deduplicated automatically across duplicate Forever Magnet board posts by SHA-256 content hash.",
+      "Duplicate board posts are collapsed by SHA-256 content hash.",
     ],
     files: [
       {
@@ -684,17 +672,14 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
     architecture: "RRDBNet-23 (Residual-in-Residual Dense Block, 4x scale)",
     runtimeEngine: "ONNX Runtime Web (Tiled WebGPU / WASM)",
     browserRunnable: true,
-    weightsDeepLink: `${WEIGHTS_SOL_URL}/`,
     deviceTier: "phone-desktop",
     verified: true,
-    likes: 198,
-    apps: ["weights.sol", "Forever Magnet", "ONNX Runtime"],
     tags: ["upscaling", "super-resolution", "4x", "onnx", "int8", "solana-iq"],
     signer: SIGNER_MAIN,
     origin: "verified",
     modelCardNotes: [
       "Ultra-compact 16.3 MiB INT8 ONNX super-resolution model delivering crisp 4x HD upscaling (512px to 2048px) completely inside the browser.",
-      "Integrates directly with SDXS-512 DreamShaper outputs inside weights.sol.",
+      "Pairs with SDXS-512 DreamShaper outputs for 4x upscaling.",
     ],
     files: [
       {
@@ -730,11 +715,8 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
     architecture: "StyleTTS2-derived ISTFTNet (82M params, 24 kHz waveform)",
     runtimeEngine: "ONNX Runtime Web (WASM SIMD)",
     browserRunnable: true,
-    weightsDeepLink: `${WEIGHTS_SOL_URL}/`,
     deviceTier: "phone-desktop",
     verified: true,
-    likes: 254,
-    apps: ["weights.sol", "Forever Magnet", "ONNX Runtime"],
     tags: ["tts", "kokoro", "24khz", "onnx", "q8", "voice", "solana-iq"],
     signer: SIGNER_MAIN,
     origin: "verified",
@@ -828,11 +810,8 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
     architecture: "Lightweight Neural Acoustic + Vocoder (15M params, 24 kHz)",
     runtimeEngine: "ONNX Runtime Web (WASM SIMD, 10x realtime)",
     browserRunnable: true,
-    weightsDeepLink: `${WEIGHTS_SOL_URL}/`,
     deviceTier: "phone-desktop",
     verified: true,
-    likes: 184,
-    apps: ["weights.sol", "Forever Magnet", "ONNX Runtime"],
     tags: ["tts", "nano", "fast", "onnx", "int8", "mobile-safe", "solana-iq"],
     signer: SIGNER_MAIN,
     origin: "verified",
@@ -913,11 +892,8 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
     architecture: "RoPE Encoder-Decoder ASR (6 layers, 8 heads, variable-length audio)",
     runtimeEngine: "ONNX Runtime Web (WASM SIMD, 16 kHz mic stream)",
     browserRunnable: true,
-    weightsDeepLink: `${WEIGHTS_SOL_URL}/`,
     deviceTier: "phone-desktop",
     verified: true,
-    likes: 215,
-    apps: ["weights.sol", "Forever Magnet", "ONNX Runtime"],
     tags: ["asr", "speech-to-text", "moonshine", "onnx", "int8", "16khz", "solana-iq"],
     signer: SIGNER_MAIN,
     origin: "verified",
@@ -971,154 +947,6 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
       },
     ],
   }),
-];
-
-export const VERIFIED_DATASETS: readonly OnChainDataset[] = [
-  {
-    id: "kokoro-82m-voice-pack",
-    org: "hexgrad",
-    name: "kokoro-82m-voice-embeddings",
-    repoId: "hexgrad/kokoro-82m-voice-embeddings",
-    category: "Audio Embeddings",
-    chain: "solana",
-    fileCount: 7,
-    totalBytes: 522_240 * 7,
-    summary: "7 verified 24 kHz neural speaker style tensors (Heart, Bella, Sky, Michael, Adam, Emma, George) inscribed permanently on Solana IQ.",
-    sourceSig: "5DAF4nhiaPxtoTSJU3PVkH5YvhqhvpZWgaGhYVqbwkZbt4Qu14ez561sizQsef1iQxhfChkUCKbRvVvmvYZd5DnE",
-    sha256: "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b",
-    verified: true,
-    license: "Apache-2.0",
-  },
-  {
-    id: "kitten-tts-voice-pack",
-    org: "KittenML",
-    name: "kitten-tts-nano-voices",
-    repoId: "KittenML/kitten-tts-nano-voices",
-    category: "Audio Embeddings",
-    chain: "solana",
-    fileCount: 8,
-    totalBytes: 409_600 * 8,
-    summary: "8 lightweight speaker conditioning binaries (Bella, Jasper, Luna, Bruno, Rosie, Hugo, Kiki, Leo) for KittenTTS Nano 0.8.",
-    sourceSig: "2saZnj3UJhGAdsdf4kbtePHRd12tHXxfnBpFxThvsAzMVi5k4yaCxpPye5Wk2CwtvYqLcPHEJ4rtUha6yCp46qYq",
-    sha256: "0f56274d033abbb4103140ff346e4f343c31dd0d2d3a45269a0988245291330e",
-    verified: true,
-    license: "Apache-2.0",
-  },
-  {
-    id: "iq-multimodal-tokenizers",
-    org: "weights-sol",
-    name: "browser-tokenizers-pack",
-    repoId: "weights-sol/browser-tokenizers-pack",
-    category: "Tokenizers & Vocab",
-    chain: "solana",
-    fileCount: 6,
-    totalBytes: 3_297_552 + 2_422_191 + 1_059_962 + 524_619 + 307_260 + 124_440,
-    summary: "CLIP BPE vocab/merges, T5 Unigram, LFM2-VL JSON, Moonshine vocab, and Pocket-TTS metadata inscribed for zero-CDN browser AI.",
-    sourceSig: "3ki71WEoM2dbnojZjrphnkN4WrohRJrbVraA8pnreHS4HCAahuQgSqpWwkdpEVyvUHtUrkbADh5tnjwW4msmkTvg",
-    sha256: "110f0ce6590eb6dfc502d56926e76935d2f2aee68fa78db2202295913fb73168",
-    verified: true,
-    license: "MIT",
-  },
-  {
-    id: "templeos-iso-archive",
-    org: "forevermagnet",
-    name: "TempleOS-ISO-Archive",
-    repoId: "forevermagnet/TempleOS-ISO-Archive",
-    category: "System Archive",
-    chain: "solana",
-    fileCount: 1,
-    totalBytes: 17_350_656,
-    summary: "Historical TempleOS ISO disk image inscribed on Solana IQ via Forever Magnet v7 with WebSeed .torrent support.",
-    sourceSig: "2ENm8Sr4Kd9YirXov4gFmvB6UFXXXCpeFHcdWh3i5AwkotSkEMQ5xkdG9r3VGSPrAnSwkce2K7fySqbQiQk59598",
-    manifestSig: "5VoD1scZEaVCVi8LFzrm7qortBjbKdnedeT7AQjPAQFiV1ZPEqDeurtULnU9cF3o26uWpvSzMGQTTEgAqtWQRfCf",
-    sha256: "5d0fc944e5d89c155c0fc17c148646715bc1db6fa5750c0b913772cfec19ba26",
-    verified: true,
-    license: "Public Domain",
-  },
-];
-
-export const VERIFIED_SPACES: readonly OnChainSpace[] = [
-  {
-    id: "weights-sol",
-    org: "NubsCarson",
-    name: "weights.sol",
-    title: "weights.sol - Local Browser AI Studio",
-    tagline: "Run permanently inscribed Solana LLMs, Vision, Diffusion, TTS, STT, and MusicGen 100% locally in your browser.",
-    description:
-      "Zero-backend static IQ Pages application streaming verified GGUF and ONNX weights directly from Solana via IQ Gateway into WebGPU and WebAssembly.",
-    url: `${WEIGHTS_SOL_URL}/`,
-    repoUrl: "https://github.com/NubsCarson/weights.sol",
-    runtime: "WebGPU + WASM (wllama & ONNX Runtime)",
-    chainLabel: "Solana IQ",
-    status: "Running on IQ",
-    accentColor: "#eab308",
-    badgeEmoji: "W",
-    highlights: [
-      "Direct ?sig= deep links for instant GGUF loading",
-      "SHA-256 verification before execution",
-      "Chat, Live Camera Vision, 1-step SDXS, 4x Upscale, Voice Cloning, MusicGen",
-    ],
-  },
-  {
-    id: "forevermagnet-sol",
-    org: "NubsCarson",
-    name: "forevermagnet.sol",
-    title: "Forever Magnet - On-Chain Archive & WebSeed Index",
-    tagline: "Permanent BitTorrent v1 + HTTP WebSeed registry anchored on Solana and BNB Smart Chain.",
-    description:
-      "Publishes and indexes v7 archive manifests with compact piece hashes so any standard torrent client or browser can stream multi-gigabyte files directly from blockchain state.",
-    url: `${FOREVER_MAGNET_URL}/`,
-    runtime: "Solana txv1 TPU Blast + BSC IQ SDK",
-    chainLabel: "Solana + BSC",
-    status: "Running on IQ",
-    accentColor: "#38bdf8",
-    badgeEmoji: "FM",
-    highlights: [
-      "Shared on-chain board PDA H1jcnT...d3f4",
-      "Instant .torrent WebSeed generation from /torrent/<sig>.torrent",
-      "Zero-rent permanent archive pointers across Solana & BSC",
-    ],
-  },
-  {
-    id: "inscribe-codes",
-    org: "IQCoreTeam",
-    name: "inscribe.codes",
-    title: "Inscribe Studio - IQ Developer Platform",
-    tagline: "Inscribe apps, permanent websites, media collections, and AI artifacts directly on-chain via IQ.",
-    description:
-      "Official IQ Core Team inscription interface supporting Code-In sessions, IQ Pages deployments, and multichain permanent data storage.",
-    url: `${INSCRIBE_CODES_URL}/`,
-    runtime: "IQ Code-In Protocol",
-    chainLabel: "Solana + EVM",
-    status: "Running on IQ",
-    accentColor: "#a855f7",
-    badgeEmoji: "IQ",
-    highlights: [
-      "Deterministic burner upload sessions with automatic refund",
-      "IQ Pages permanent web hosting",
-      "Multichain SDK compatibility across Solana and BSC",
-    ],
-  },
-  {
-    id: "iq-gateway",
-    org: "IQCoreTeam",
-    name: "gateway.solanainternet.com",
-    title: "Solana Internet IQ Gateway",
-    tagline: "High-speed HTTP/Range streaming cache, /media/ binary proxy, WebSeed server, and /tpu/blast relay.",
-    description:
-      "Reads and caches immutable IQ Code-In sessions from Solana and BSC RPCs, exposing standard HTTP byte-range streaming and table indexing for browsers and CLI tools.",
-    url: "https://gateway.solanainternet.com/health",
-    runtime: "Rust / Bun Streaming Gateway",
-    chainLabel: "Solana + BSC",
-    status: "Live Infrastructure",
-    accentColor: "#34d399",
-    badgeEmoji: "GW",
-    highlights: [
-      "Byte-range streaming for 1 GiB+ GGUF & ONNX files",
-      "Live /table/<pda>/rows and BSC ?network=bsc indexing",
-      "Direct QUIC /tpu/blast transaction batch relay",
-    ],
-  },
 ];
 
 export const ALL_VERIFIED_FILES: readonly ModelFileEntry[] = VERIFIED_MODEL_REPOS.flatMap(

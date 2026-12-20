@@ -1,5 +1,5 @@
 import { TASK_METADATA } from "../data/verified-catalog.ts";
-import { formatBytes, formatRelativeTime } from "../lib/links.ts";
+import { fileTorrentUrl, formatBytes, formatRelativeTime } from "../lib/links.ts";
 import type {
   CatalogFilterState,
   LiveSyncStatus,
@@ -76,30 +76,30 @@ export function ModelCatalog({
             <span>Filters</span>
           </button>
 
-          <label className="hf-switch-label">
-            <input
-              type="checkbox"
-              className="hf-switch-input"
-              checked={filters.browserRunnableOnly}
-              onChange={(e) => onUpdateFilters({ browserRunnableOnly: e.target.checked })}
-            />
-            <span className="hf-switch-track" aria-hidden="true">
-              <span className="hf-switch-thumb" />
-            </span>
-            <span>Browser runnable</span>
-          </label>
-
           <button
             type="button"
-            className={`weights-ready-pill${filters.weightsReadyOnly ? " is-active" : ""}`}
-            aria-pressed={filters.weightsReadyOnly}
-            onClick={() => onUpdateFilters({ weightsReadyOnly: !filters.weightsReadyOnly })}
+            className={`inference-pill${filters.browserRunnableOnly ? " is-active" : ""}`}
+            aria-pressed={filters.browserRunnableOnly}
+            onClick={() => onUpdateFilters({ browserRunnableOnly: !filters.browserRunnableOnly })}
           >
             <span className="pill-bolt">
               <BoltIcon size={12} />
             </span>
-            <span>weights.sol Ready</span>
+            <span>Inference Available</span>
           </button>
+
+          <label className="hf-switch-label">
+            <input
+              type="checkbox"
+              className="hf-switch-input"
+              checked={filters.torrentOnly}
+              onChange={(e) => onUpdateFilters({ torrentOnly: e.target.checked })}
+            />
+            <span className="hf-switch-track" aria-hidden="true">
+              <span className="hf-switch-thumb" />
+            </span>
+            <span>.torrent WebSeed</span>
+          </label>
 
           <label className="sort-select-wrap" aria-label="Sort models">
             <span className="sort-prefix" aria-hidden="true">
@@ -110,8 +110,8 @@ export function ModelCatalog({
               value={filters.sort}
               onChange={(e) => onUpdateFilters({ sort: e.target.value as SortOption })}
             >
-              <option value="trending">Trending</option>
               <option value="recent">Recently inscribed</option>
+              <option value="liked">Liked</option>
               <option value="largest">Largest</option>
               <option value="smallest">Smallest</option>
               <option value="files">Most files</option>
@@ -142,13 +142,13 @@ export function ModelCatalog({
         <div className="empty-catalog-card">
           <h2 className="empty-catalog-title">
             {filters.chain === "bsc"
-              ? "No AI models inscribed on BSC IQ yet"
+              ? "No models indexed on BSC IQ yet"
               : "No matching on-chain models"}
           </h2>
           <p className="empty-catalog-desc">
             {filters.chain === "bsc"
-              ? "IQ Hub reads live BSC records from iq6900-codein-feed-v1 / global-feed via gateway.solanainternet.com (?network=bsc). Preview inscription costs or publish the first BSC model."
-              : "Try clearing one of your active filters or searching by filename, architecture, or task."}
+              ? "IQ Face reads live BSC rows from iq6900-codein-feed-v1 / global-feed via gateway.solanainternet.com (?network=bsc). Estimate BSC costs or prepare a v7 manifest."
+              : "Clear an active filter or search by filename, architecture, or task."}
           </p>
           <div className="empty-catalog-actions">
             {filters.chain === "bsc" && (
@@ -157,7 +157,7 @@ export function ModelCatalog({
                 className="btn-primary-amber"
                 onClick={() => onOpenNewModelForChain("bsc")}
               >
-                Preview BSC Model Inscription
+                Prepare BSC Model
               </button>
             )}
             <button type="button" className="btn-secondary" onClick={onResetFilters}>
@@ -170,7 +170,8 @@ export function ModelCatalog({
           {repos.map((repo) => {
             const taskMeta = TASK_METADATA[repo.task];
             const isLiked = likedRepoIds.has(repo.repoId);
-            const displayLikes = repo.likes + (isLiked ? 1 : 0);
+            const hasTorrent = repo.files.some((f) => fileTorrentUrl(f) !== null);
+            const runtimeBadge = repo.format === "GGUF" ? "WASM" : "WebGPU";
             return (
               <article key={repo.id} className="model-card">
                 <button
@@ -180,7 +181,7 @@ export function ModelCatalog({
                 >
                   <div className="model-card-row-top">
                     <div className="model-card-title-group">
-                      <OrgAvatar org={repo.org} size={16} />
+                      <OrgAvatar org={repo.org} size={18} />
                       <span className="model-card-repo-id">{repo.repoId}</span>
                     </div>
 
@@ -190,9 +191,9 @@ export function ModelCatalog({
                         {repo.chain === "solana" ? "Solana IQ" : "BSC IQ"}
                       </span>
                       {repo.verified && (
-                        <span className="mini-verified-badge" title="All files SHA-256 verified">
+                        <span className="mini-verified-badge" title="All files have recorded SHA-256 hashes">
                           <ShieldCheckIcon size={12} />
-                          <span>SHA-256 Verified</span>
+                          <span>SHA-256</span>
                         </span>
                       )}
                     </div>
@@ -215,22 +216,36 @@ export function ModelCatalog({
                     <span className="meta-item">
                       {repo.files.length} {repo.files.length === 1 ? "file" : "files"}
                     </span>
-                    <span className="meta-dot" aria-hidden="true">·</span>
-                    <span className="meta-item">Updated {formatRelativeTime(repo.updatedAt)}</span>
+                    {repo.updatedAt && (
+                      <>
+                        <span className="meta-dot" aria-hidden="true">·</span>
+                        <span className="meta-item">Updated {formatRelativeTime(repo.updatedAt)}</span>
+                      </>
+                    )}
                     {repo.browserRunnable && (
                       <>
                         <span className="meta-dot" aria-hidden="true">·</span>
-                        <span className="meta-item meta-weights">
-                          <BoltIcon size={12} />
-                          <span>weights.sol</span>
+                        <span className="meta-item meta-runtime">
+                          <BoltIcon size={11} />
+                          <span>{runtimeBadge}</span>
                         </span>
                       </>
                     )}
-                    <span className="meta-dot" aria-hidden="true">·</span>
-                    <span className="meta-item">
-                      <HeartIcon size={12} filled={isLiked} />
-                      <span>{displayLikes}</span>
-                    </span>
+                    {hasTorrent && (
+                      <>
+                        <span className="meta-dot" aria-hidden="true">·</span>
+                        <span className="meta-item mono-text">.torrent</span>
+                      </>
+                    )}
+                    {isLiked && (
+                      <>
+                        <span className="meta-dot" aria-hidden="true">·</span>
+                        <span className="meta-item meta-liked">
+                          <HeartIcon size={12} filled />
+                          <span>Liked</span>
+                        </span>
+                      </>
+                    )}
                   </div>
                 </button>
               </article>

@@ -1,0 +1,385 @@
+import { useEffect, useRef, useState } from "react";
+import { downloadOnChainFile } from "../lib/download.ts";
+import {
+  buildBscAddressUrl,
+  buildExplorerTxUrl,
+  buildGatewayMediaUrl,
+  buildGatewayViewUrl,
+  buildSolscanAccountUrl,
+  buildWebSeedMagnetUri,
+  fileTorrentUrl,
+  formatBytes,
+  formatExactBytes,
+  formatRelativeTime,
+  formatUtcDate,
+} from "../lib/links.ts";
+import { chooseVerifyMode, verifyOnChainFile, type VerifyResult } from "../lib/verify.ts";
+import type { ModelFileEntry } from "../types.ts";
+import { CheckIcon, CloseIcon, CopyIcon, DownloadIcon, ExternalLinkIcon, FileIcon, ShieldCheckIcon } from "./Icons.tsx";
+import { useCopyState, useToast } from "./Toast.tsx";
+
+interface FileInspectorProps {
+  readonly file: ModelFileEntry | null;
+  readonly repoId: string;
+  readonly onClose: () => void;
+}
+
+type VerifyState =
+  | { readonly status: "idle" }
+  | { readonly status: "running"; readonly loaded: number; readonly total: number }
+  | { readonly status: "done"; readonly result: VerifyResult }
+  | { readonly status: "error"; readonly message: string };
+
+function errorMessage(error: unknown) {
+  if (error instanceof DOMException && error.name === "AbortError") return "Cancelled.";
+  return error instanceof Error ? error.message : "Request failed.";
+}
+
+export function FileInspector({ file, repoId, onClose }: FileInspectorProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const { notify } = useToast();
+  const { copiedKey, copy } = useCopyState();
+  const [verify, setVerify] = useState<VerifyState>({ status: "idle" });
+  const [download, setDownload] = useState<{ loaded: number; total: number } | null>(null);
+  const [lastFile, setLastFile] = useState<ModelFileEntry | null>(file);
+
+  if (file && file !== lastFile) setLastFile(file);
+  const shown = file ?? lastFile;
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (file && !dialog.open) dialog.showModal();
+    if (!file && dialog.open) dialog.close();
+  }, [file]);
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setVerify({ status: "idle" });
+    setDownload(null);
+  }, [file?.id]);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  const handleClose = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    onClose();
+  };
+
+  if (!shown) {
+    return <dialog ref={dialogRef} className="file-inspector" aria-label="File details" onClose={handleClose} />;
+  }
+
+  const mediaUrl = buildGatewayMediaUrl(shown.sourceSig, shown.chain);
+  const torrentUrl = fileTorrentUrl(shown);
+  const magnet = buildWebSeedMagnetUri(shown);
+  const mode = chooseVerifyMode(shown.bytes);
+  const explorerName = shown.chain === "solana" ? "Solscan" : "BscScan";
+  const canStream = !shown.noMediaPayload;
+
+  const runVerify = async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setVerify({ status: "running", loaded: 0, total: shown.bytes });
+    try {
+      const result = await verifyOnChainFile(shown, {
+        signal: controller.signal,
+        onProgress: (loaded, total) => setVerify({ status: "running", loaded, total }),
+      });
+      if (controller.signal.aborted) return;
+      setVerify({ status: "done", result });
+      notify(result.ok ? `${shown.filename}: verified` : `${shown.filename}: verification failed`, result.ok ? "success" : "error");
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setVerify({ status: "error", message: errorMessage(error) });
+    }
+  };
+
+  const runDownload = async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setDownload({ loaded: 0, total: shown.bytes });
+    try {
+      const outcome = await downloadOnChainFile(shown, {
+        signal: controller.signal,
+        onProgress: (loaded, total) => setDownload({ loaded, total }),
+      });
+      if (outcome.kind === "saved") {
+        notify(
+          outcome.verified ? `Saved ${shown.filename} (SHA-256 verified)` : `Saved ${shown.filename}, but its SHA-256 does not match`,
+          outcome.verified ? "success" : "error",
+        );
+      } else {
+        notify(`Opened the gateway stream. The browser saves it under the signature name; rename it to ${shown.filename}.`, "info");
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) notify(`Download failed: ${errorMessage(error)}`, "error");
+    } finally {
+      if (!controller.signal.aborted) setDownload(null);
+    }
+  };
+
+  const busy = verify.status === "running" || download !== null;
+  const progress = verify.status === "running" ? verify : download;
+  const pct = progress && progress.total > 0 ? Math.min(100, Math.round((progress.loaded / progress.total) * 100)) : 0;
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="file-inspector"
+      aria-labelledby="file-inspector-title"
+      onClose={handleClose}
+      onClick={(event) => {
+        if (event.target === dialogRef.current) dialogRef.current?.close();
+      }}
+    >
+      <div className="inspector-shell">
+        <header className="inspector-head">
+          <div className="inspector-crumb mono-text">
+            <span>{repoId}</span>
+            <span className="inspector-crumb-sep">/</span>
+            <span>main</span>
+          </div>
+          <button type="button" className="dialog-close-btn" aria-label="Close file details" onClick={() => dialogRef.current?.close()}>
+            <CloseIcon size={16} />
+          </button>
+        </header>
+
+        <div className="inspector-title-row">
+          <FileIcon size={16} />
+          <h2 id="file-inspector-title" className="inspector-title mono-text">{shown.filename}</h2>
+          <button
+            type="button"
+            className="icon-copy-btn"
+            aria-label="Copy filename"
+            onClick={() => void copy("name", shown.filename, "filename")}
+          >
+            {copiedKey === "name" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+          </button>
+        </div>
+        <div className="inspector-tags">
+          <span className="file-role-tag">{shown.role}</span>
+          <span className="file-role-tag mono-text">{shown.mime}</span>
+          <span className={`mini-chain-badge chain-${shown.chain}`}>
+            <span className={`chain-dot chain-dot-${shown.chain}`} aria-hidden="true" />
+            {shown.chain === "solana" ? "Solana" : "BSC"}
+          </span>
+          {shown.fromLiveBoard && <span className="file-role-tag">live board</span>}
+        </div>
+
+        <div className="inspector-actions">
+          {canStream && (
+            <button type="button" className="btn-primary-amber btn-sm" onClick={() => void runDownload()} disabled={busy}>
+              <DownloadIcon size={13} />
+              <span>{download ? `Downloading ${pct}%` : `Download (${formatBytes(shown.bytes)})`}</span>
+            </button>
+          )}
+          {canStream && (
+            <button type="button" className="btn-secondary btn-sm" onClick={() => void runVerify()} disabled={busy}>
+              <ShieldCheckIcon size={13} />
+              <span>
+                {verify.status === "running"
+                  ? mode === "full" ? `Hashing ${pct}%` : "Checking..."
+                  : mode === "full" ? "Verify SHA-256 live" : "Verify size + gateway digest"}
+              </span>
+            </button>
+          )}
+          {torrentUrl && (
+            <button type="button" className="btn-secondary btn-sm" onClick={() => void copy("torrent", torrentUrl, ".torrent link")}>
+              {copiedKey === "torrent" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+              <span>{copiedKey === "torrent" ? "Copied" : "Copy .torrent"}</span>
+            </button>
+          )}
+          {busy && (
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => {
+                abortRef.current?.abort();
+                setDownload(null);
+                setVerify({ status: "error", message: "Cancelled." });
+              }}
+            >
+              Cancel
+            </button>
+          )}
+        </div>
+
+        {progress && (
+          <div className="inspector-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
+            <span style={{ width: `${pct}%` }} />
+          </div>
+        )}
+
+        {!canStream && (
+          <div className="inspector-note">
+            This manifest has no separate payload session, so the gateway has no /media/ stream for it. Inspect the
+            record on the gateway viewer instead.
+          </div>
+        )}
+
+        {verify.status === "done" && (
+          <div className={`verify-panel ${verify.result.ok ? "is-ok" : "is-bad"}`}>
+            <strong>
+              {verify.result.ok
+                ? verify.result.mode === "full" ? "SHA-256 match" : "Size and gateway digest match"
+                : "Mismatch"}
+            </strong>
+            <p>{verify.result.detail}</p>
+            <dl className="verify-dl">
+              {verify.result.computedSha256 && (
+                <>
+                  <dt>Computed here</dt>
+                  <dd className="mono-text break-all">{verify.result.computedSha256}</dd>
+                </>
+              )}
+              {verify.result.gatewayDigest && (
+                <>
+                  <dt>Gateway X-IQ-Digest</dt>
+                  <dd className="mono-text break-all">{verify.result.gatewayDigest}</dd>
+                </>
+              )}
+              <dt>Bytes</dt>
+              <dd className="mono-text">
+                {verify.result.receivedBytes === null ? "not reported" : formatExactBytes(verify.result.receivedBytes)}
+              </dd>
+              <dt>Took</dt>
+              <dd className="mono-text">{(verify.result.elapsedMs / 1000).toFixed(2)} s</dd>
+            </dl>
+          </div>
+        )}
+        {verify.status === "error" && <div className="verify-panel is-bad"><p>{verify.message}</p></div>}
+        {verify.status === "idle" && canStream && mode === "head" && (
+          <p className="inspector-hint">
+            {formatBytes(shown.bytes)} is above the in-tab hashing limit, so the check compares the byte length and the
+            SHA-256 the gateway attests. Download the file and run <code className="inline-mono">shasum -a 256</code> for
+            a local hash.
+          </p>
+        )}
+
+        <dl className="inspector-dl">
+          <div className="inspector-row">
+            <dt>Size</dt>
+            <dd className="mono-text">
+              {formatExactBytes(shown.bytes)} <span className="inspector-muted">({formatBytes(shown.bytes)})</span>
+            </dd>
+          </div>
+          <div className="inspector-row">
+            <dt>SHA-256</dt>
+            <dd className="inspector-copy-row">
+              <code className="mono-text break-all">{shown.sha256 || "not recorded"}</code>
+              {shown.sha256 && (
+                <button type="button" className="icon-copy-btn" aria-label="Copy SHA-256" onClick={() => void copy("sha", shown.sha256, "SHA-256")}>
+                  {copiedKey === "sha" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                </button>
+              )}
+            </dd>
+          </div>
+          <div className="inspector-row">
+            <dt>Payload tx</dt>
+            <dd className="inspector-copy-row">
+              <a href={buildExplorerTxUrl(shown.sourceSig, shown.chain)} target="_blank" rel="noopener noreferrer" className="proof-link mono-text break-all">
+                {shown.sourceSig}
+              </a>
+              <button type="button" className="icon-copy-btn" aria-label="Copy payload signature" onClick={() => void copy("src", shown.sourceSig, "payload signature")}>
+                {copiedKey === "src" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+              </button>
+            </dd>
+          </div>
+          {shown.manifestSig && (
+            <div className="inspector-row">
+              <dt>Manifest tx</dt>
+              <dd className="inspector-copy-row">
+                <a href={buildExplorerTxUrl(shown.manifestSig, shown.chain)} target="_blank" rel="noopener noreferrer" className="proof-link mono-text break-all">
+                  {shown.manifestSig}
+                </a>
+                <button type="button" className="icon-copy-btn" aria-label="Copy manifest signature" onClick={() => void copy("man", shown.manifestSig!, "manifest signature")}>
+                  {copiedKey === "man" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                </button>
+              </dd>
+            </div>
+          )}
+          {shown.signer && (
+            <div className="inspector-row">
+              <dt>Signer</dt>
+              <dd>
+                <a
+                  href={shown.chain === "solana" ? buildSolscanAccountUrl(shown.signer) : buildBscAddressUrl(shown.signer)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="proof-link mono-text break-all"
+                >
+                  {shown.signer}
+                </a>
+              </dd>
+            </div>
+          )}
+          <div className="inspector-row">
+            <dt>Block time</dt>
+            <dd className="mono-text">
+              {formatUtcDate(shown.blockTime)}
+              {shown.blockTime ? <span className="inspector-muted"> ({formatRelativeTime(shown.blockTime)})</span> : null}
+            </dd>
+          </div>
+          {canStream && (
+            <div className="inspector-row">
+              <dt>Gateway URL</dt>
+              <dd className="inspector-copy-row">
+                <a href={mediaUrl} target="_blank" rel="noopener noreferrer" className="proof-link mono-text break-all">{mediaUrl}</a>
+                <button type="button" className="icon-copy-btn" aria-label="Copy gateway URL" onClick={() => void copy("url", mediaUrl, "gateway URL")}>
+                  {copiedKey === "url" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                </button>
+              </dd>
+            </div>
+          )}
+          {shown.infoHash && (
+            <div className="inspector-row">
+              <dt>BT infohash</dt>
+              <dd className="mono-text break-all">{shown.infoHash}</dd>
+            </div>
+          )}
+          {torrentUrl && (
+            <div className="inspector-row">
+              <dt>.torrent</dt>
+              <dd>
+                <a href={torrentUrl} target="_blank" rel="noopener noreferrer" className="proof-link mono-text break-all">{torrentUrl}</a>
+              </dd>
+            </div>
+          )}
+          {magnet && (
+            <div className="inspector-row">
+              <dt>Magnet</dt>
+              <dd className="inspector-copy-row">
+                <code className="mono-text break-all inspector-magnet">{magnet}</code>
+                <button type="button" className="icon-copy-btn" aria-label="Copy magnet link" onClick={() => void copy("mag", magnet, "magnet link")}>
+                  {copiedKey === "mag" ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                </button>
+              </dd>
+            </div>
+          )}
+        </dl>
+
+        <div className="inspector-links">
+          <a href={buildExplorerTxUrl(shown.sourceSig, shown.chain)} target="_blank" rel="noopener noreferrer" className="btn-secondary btn-sm">
+            <span>{explorerName}</span>
+            <ExternalLinkIcon size={12} />
+          </a>
+          <a
+            href={buildGatewayViewUrl(shown.manifestSig ?? shown.sourceSig, shown.chain)}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn-secondary btn-sm"
+          >
+            <span>Gateway /view/</span>
+            <ExternalLinkIcon size={12} />
+          </a>
+        </div>
+      </div>
+    </dialog>
+  );
+}

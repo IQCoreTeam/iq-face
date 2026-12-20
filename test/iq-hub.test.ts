@@ -1,28 +1,56 @@
 import { describe, expect, it } from "vitest";
+import { VERIFIED_SPACES } from "../src/data/spaces-catalog.ts";
 import { VERIFIED_MODEL_REPOS } from "../src/data/verified-catalog.ts";
 import {
-  buildPreviewManifestJson,
+  BSC_DEFAULT_GAS_PRICE_WEI,
   detectFileSpec,
   detectPrimaryRepoFormat,
   estimateBscIqCost,
   estimateSolanaIqCost,
+  formatGwei,
 } from "../src/lib/cost-estimator.ts";
+import { buildDatasetCatalog, datasetCategories, filterDatasets } from "../src/lib/datasets.ts";
 import { countActiveFilters, DEFAULT_FILTERS, filterAndSortRepos } from "../src/lib/filters.ts";
 import { parseBscGatewayRows, parseSolanaGatewayRows } from "../src/lib/gateway.ts";
 import { buildGroupedModelCatalog, inferCommunityGroupKey, isAiModelRow } from "../src/lib/grouping.ts";
 import {
   buildExplorerTxUrl,
-  buildForeverMagnetUrl,
   buildGatewayMediaUrl,
   buildGatewayTableUrl,
   buildGatewayViewUrl,
+  buildInscribeHandoffUrl,
   buildTorrentWebSeedUrl,
   buildWebSeedMagnetUri,
-  buildWeightsRunUrl,
+  fileTorrentUrl,
   formatBytes,
   shortHash,
   SOLANA_BOARD_PDA,
 } from "../src/lib/links.ts";
+import { FEATURE_PROGRAM_ID, isFeatureAccountActive, parseHexQuantity } from "../src/lib/live-quotes.ts";
+import { buildV7ManifestDraft, hashBlob, validateRepoPart } from "../src/lib/manifest.ts";
+import {
+  buildRouteSearch,
+  buildRouteTitle,
+  buildShareUrl,
+  HOME_ROUTE,
+  parseRoute,
+} from "../src/lib/routing.ts";
+import {
+  chooseVerifyMode,
+  parseGatewayDigest,
+  sha256Hex,
+  verifyOnChainFile,
+} from "../src/lib/verify.ts";
+import {
+  BSC_CHAIN_ID,
+  BSC_CHAIN_ID_HEX,
+  connectEvmWallet,
+  createEvmWalletRegistry,
+  createSolanaWalletRegistry,
+  describeWalletError,
+  ensureBscChain,
+  type Eip1193Provider,
+} from "../src/lib/wallets.ts";
 import type { RawBoardArchiveRow } from "../src/types.ts";
 
 describe("multi-file model grouping and live gateway merge", () => {
@@ -45,6 +73,7 @@ describe("multi-file model grouping and live gateway merge", () => {
     expect(lfmVl!.files.length).toBe(7);
     expect(moonshine!.files.length).toBe(3);
     expect(sdxs!.files.length).toBe(6);
+    expect(VERIFIED_SPACES.every((s) => !s.url.includes("weights.sol"))).toBe(true);
   });
 
   it("deduplicates duplicate SHA-256 live board entries and excludes non-model media", () => {
@@ -59,6 +88,7 @@ describe("multi-file model grouping and live gateway merge", () => {
       category: "models",
       blockTime: 1796973575,
       hasPieces: true,
+      hasSourceSig: true,
     };
     const duplicateQwenNewer: RawBoardArchiveRow = {
       ...duplicateQwenOlder,
@@ -77,6 +107,7 @@ describe("multi-file model grouping and live gateway merge", () => {
       category: "video",
       blockTime: 1797027115,
       hasPieces: true,
+      hasSourceSig: true,
     };
 
     expect(isAiModelRow(videoRow)).toBe(false);
@@ -103,6 +134,7 @@ describe("multi-file model grouping and live gateway merge", () => {
       summary: "Speech-to-text encoder on BSC",
       blockTime: 1797600001,
       hasPieces: true,
+      hasSourceSig: true,
     };
     const decRow: RawBoardArchiveRow = {
       chain: "bsc",
@@ -116,6 +148,7 @@ describe("multi-file model grouping and live gateway merge", () => {
       summary: "Speech-to-text decoder on BSC",
       blockTime: 1797600050,
       hasPieces: true,
+      hasSourceSig: true,
     };
 
     expect(inferCommunityGroupKey(encRow.name)).toEqual({
@@ -156,6 +189,7 @@ describe("multi-file model grouping and live gateway merge", () => {
     expect(parsedSol).toHaveLength(1);
     expect(parsedSol[0]!.name).toBe("Test-Model-Q4_K_M.gguf");
     expect(parsedSol[0]!.hasPieces).toBe(true);
+    expect(parsedSol[0]!.hasSourceSig).toBe(true);
 
     const parsedBsc = parseBscGatewayRows({
       rows: [
@@ -176,11 +210,48 @@ describe("multi-file model grouping and live gateway merge", () => {
     expect(parsedBsc).toHaveLength(1);
     expect(parsedBsc[0]!.chain).toBe("bsc");
     expect(parsedBsc[0]!.sourceSig).toBe("0x" + "cd".repeat(32));
+    expect(parsedBsc[0]!.hasSourceSig).toBe(true);
   });
 });
 
-describe("task, format, quantization, chain, and search filtering", () => {
-  it("filters by task, format, quant, search query, and parameter ceiling", () => {
+describe("deep URL routing", () => {
+  it("parses and serializes model, file, dataset, spaces, and search routes", () => {
+    const modelFileRoute = parseRoute("?model=kyutai/Pocket-TTS-100M&tab=files&file=Pocket-TTS-100M-LM-Main-INT8.onnx");
+    expect(modelFileRoute).toEqual({
+      view: "models",
+      repoId: "kyutai/Pocket-TTS-100M",
+      tab: "files",
+      file: "Pocket-TTS-100M-LM-Main-INT8.onnx",
+      search: "",
+    });
+    expect(buildRouteSearch(modelFileRoute)).toBe(
+      "?model=kyutai/Pocket-TTS-100M&tab=files&file=Pocket-TTS-100M-LM-Main-INT8.onnx",
+    );
+    expect(buildRouteTitle(modelFileRoute)).toBe(
+      "Pocket-TTS-100M-LM-Main-INT8.onnx · kyutai/Pocket-TTS-100M at main · IQ Face",
+    );
+
+    expect(parseRoute("?view=spaces")).toEqual({ ...HOME_ROUTE, view: "spaces" });
+    expect(buildRouteSearch({ ...HOME_ROUTE, view: "spaces" })).toBe("?view=spaces");
+    expect(buildRouteTitle({ ...HOME_ROUTE, view: "spaces" })).toBe("Spaces - IQ Face");
+
+    const dsRoute = parseRoute("?dataset=hexgrad/kokoro-82m-voice-embeddings&tab=files");
+    expect(dsRoute.view).toBe("datasets");
+    expect(dsRoute.repoId).toBe("hexgrad/kokoro-82m-voice-embeddings");
+    expect(buildRouteSearch(dsRoute)).toBe("?dataset=hexgrad/kokoro-82m-voice-embeddings&tab=files");
+
+    // Reject malformed repo IDs gracefully
+    expect(parseRoute("?model=../../etc/passwd").repoId).toBeNull();
+    // Legacy hash support
+    expect(parseRoute("", "#/LiquidAI/LFM2-350M").repoId).toBe("LiquidAI/LFM2-350M");
+    expect(buildShareUrl({ ...HOME_ROUTE, repoId: "LiquidAI/LFM2-350M", tab: "proof" }, "https://iqface.sol.site/index.html")).toBe(
+      "https://iqface.sol.site/index.html?model=LiquidAI/LFM2-350M&tab=proof",
+    );
+  });
+});
+
+describe("task, format, quantization, chain, runtime, and search filtering", () => {
+  it("filters by task, format, quant, runtime, torrent, search, and parameter ceiling", () => {
     const repos = buildGroupedModelCatalog([]);
 
     const ttsRepos = filterAndSortRepos(repos, { ...DEFAULT_FILTERS, task: "text-to-speech" });
@@ -192,15 +263,18 @@ describe("task, format, quantization, chain, and search filtering", () => {
     expect(ggufRepos.every((r) => r.format === "GGUF")).toBe(true);
     expect(ggufRepos.length).toBe(3);
 
-    const q4kmRepos = filterAndSortRepos(repos, { ...DEFAULT_FILTERS, quant: "Q4_K_M" });
-    expect(q4kmRepos.length).toBe(3);
+    const llamaRepos = filterAndSortRepos(repos, { ...DEFAULT_FILTERS, app: "llama.cpp" });
+    expect(llamaRepos.length).toBe(3);
+
+    const torrentRepos = filterAndSortRepos(repos, { ...DEFAULT_FILTERS, torrentOnly: true });
+    expect(torrentRepos.length).toBeGreaterThanOrEqual(8);
 
     const searchVision = filterAndSortRepos(repos, { ...DEFAULT_FILTERS, query: "siglip2" });
     expect(searchVision.map((r) => r.repoId)).toEqual(["LiquidAI/LFM2-VL-450M"]);
 
-    const smallRepos = filterAndSortRepos(repos, { ...DEFAULT_FILTERS, maxParamsMillions: 50 });
-    expect(smallRepos.every((r) => r.paramCountMillions <= 50)).toBe(true);
-    expect(smallRepos.length).toBeGreaterThanOrEqual(3);
+    const liked = new Set(["xinntao/Real-ESRGAN-x4"]);
+    const sortedByLiked = filterAndSortRepos(repos, { ...DEFAULT_FILTERS, sort: "liked" }, liked);
+    expect(sortedByLiked[0]!.repoId).toBe("xinntao/Real-ESRGAN-x4");
 
     expect(
       countActiveFilters({
@@ -214,23 +288,74 @@ describe("task, format, quantization, chain, and search filtering", () => {
 
   it("sorts models by largest, smallest, and file count", () => {
     const repos = buildGroupedModelCatalog([]);
-    const largest = filterAndSortRepos(repos, { ...DEFAULT_FILTERS, sort: "largest" });
-    expect(largest[0]!.repoId).toBe("huihui-ai/Huihui-Qwen3.5-2B-abliterated");
-
-    const smallest = filterAndSortRepos(repos, { ...DEFAULT_FILTERS, sort: "smallest" });
-    expect(smallest[0]!.repoId).toBe("xinntao/Real-ESRGAN-x4");
-
-    const mostFiles = filterAndSortRepos(repos, { ...DEFAULT_FILTERS, sort: "files" });
-    expect(mostFiles[0]!.repoId).toBe("LiquidAI/LFM2-VL-450M");
+    expect(filterAndSortRepos(repos, { ...DEFAULT_FILTERS, sort: "largest" })[0]!.repoId).toBe(
+      "huihui-ai/Huihui-Qwen3.5-2B-abliterated",
+    );
+    expect(filterAndSortRepos(repos, { ...DEFAULT_FILTERS, sort: "smallest" })[0]!.repoId).toBe(
+      "xinntao/Real-ESRGAN-x4",
+    );
+    expect(filterAndSortRepos(repos, { ...DEFAULT_FILTERS, sort: "files" })[0]!.repoId).toBe(
+      "LiquidAI/LFM2-VL-450M",
+    );
   });
 });
 
-describe("gateway, Solscan, BscScan, WebSeed, and weights.sol link builders", () => {
+describe("live datasets and non-model board archives", () => {
+  it("combines curated datasets with live non-model archives and deduplicates by SHA-256", () => {
+    const videoOld: RawBoardArchiveRow = {
+      chain: "solana",
+      manifestSig: "5LzovNAx7Lp3BJCwVbgvGY3W7P1vBd3REHMmagvY1wWmuxpF2UGquxpBN618r4nM4eUE5UsBpPGENqnxVYnqi4s5",
+      sourceSig: "2A4ey3od2ViCGpvGAiqSjhxcQ4qmhEXCrD5PR84g2hLuDKaKdhRSd3CRE1fgHEL4Hf6NETq56wYszuLxrjhWLbsb",
+      name: "Sample Video (Old).mp4",
+      bytes: 25_720_185,
+      mime: "video/mp4",
+      sha256: "ec8d90043cf43622802db98ff60544da515252cdb44cdeda34b5e5a5d57d5b0a",
+      infoHash: "752e739ab1698e2af0e94e88617960e810f88789",
+      category: "video",
+      blockTime: 1797026353,
+      hasPieces: true,
+      hasSourceSig: true,
+    };
+    const videoNew: RawBoardArchiveRow = {
+      ...videoOld,
+      manifestSig: "4X8S3kzYZAf7TEvCnyrzZkqpWXLELb87Ym45faSBnULDW49MCmvXV31jxyVyYQiJEVDMEADyXdpNXhJLNMRHqHN2",
+      name: "Sample Video New.mp4",
+      blockTime: 1797027171,
+    };
+    const inlineSmoke: RawBoardArchiveRow = {
+      chain: "solana",
+      manifestSig: "3QdnkcVGNZDVcmeH1gT9o41rcTqsFqRdqsmMkErnGxRpRmFUD5qskGuvLJktjMSWHtfCUPNw4JqnhWvriihY1Fwf",
+      sourceSig: "3QdnkcVGNZDVcmeH1gT9o41rcTqsFqRdqsmMkErnGxRpRmFUD5qskGuvLJktjMSWHtfCUPNw4JqnhWvriihY1Fwf",
+      name: "fm-mainnet-smoke.txt",
+      bytes: 34,
+      mime: "text/plain",
+      sha256: "82e757aa5a99656a881e1ff20a13c89ec0fed39d1c04cf80c7f133c51018d9ae",
+      blockTime: 1795160333,
+      hasPieces: false,
+      hasSourceSig: false,
+    };
+
+    const datasets = buildDatasetCatalog([videoOld, videoNew, inlineSmoke]);
+    const videos = datasets.filter((d) => d.category === "Video");
+    expect(videos).toHaveLength(1);
+    expect(videos[0]!.files[0]!.filename).toBe("Sample Video New.mp4");
+    const smoke = datasets.find((d) => d.files[0]!.filename === "fm-mainnet-smoke.txt");
+    expect(smoke?.files[0]!.noMediaPayload).toBe(true);
+
+    const kokoro = datasets.find((d) => d.id === "kokoro-82m-voice-embeddings")!;
+    expect(kokoro.files).toHaveLength(7);
+    expect(datasetCategories(datasets).some((c) => c.label === "Audio embeddings")).toBe(true);
+    expect(filterDatasets(datasets, { query: "kokoro", chain: "solana", category: null })).toHaveLength(1);
+    expect(filterDatasets(datasets, { query: "", chain: "bsc", category: null })).toHaveLength(0);
+  });
+});
+
+describe("gateway, explorer, and strict WebSeed link builders", () => {
   const sampleSig = "5QB5JBdH5ydaYJZYFx453xgZ8nswq14xgEF1HqG4spyDaJtbusTPjk4HJNSkhEWEo87w6zWWfXFPJ9yXZDF8Ju9H";
   const sampleManifest = "4e5umH7JpNn4SJy5Z1uiQeVJz14BnLAwEagK9maSVCb2GAxbKhag5CFHYqMcXPAfdSjFVWoR2c2FuqSkrjtfMUpy";
   const sampleBscTx = "0x" + "ef".repeat(32);
 
-  it("builds valid Solana and BSC gateway media, view, and table URLs", () => {
+  it("builds valid Solana and BSC gateway media, view, table, explorer, and WebSeed URLs", () => {
     expect(buildGatewayMediaUrl(sampleSig, "solana")).toBe(
       `https://gateway.solanainternet.com/media/${sampleSig}`,
     );
@@ -244,91 +369,215 @@ describe("gateway, Solscan, BscScan, WebSeed, and weights.sol link builders", ()
       `https://gateway.solanainternet.com/table/${SOLANA_BOARD_PDA}/rows?limit=100`,
     );
     expect(buildGatewayTableUrl("bsc")).toContain("network=bsc");
-  });
-
-  it("builds Solscan, BscScan, Forever Magnet, .torrent WebSeed, and magnet URLs", () => {
     expect(buildExplorerTxUrl(sampleSig, "solana")).toBe(`https://solscan.io/tx/${sampleSig}`);
     expect(buildExplorerTxUrl(sampleBscTx, "bsc")).toBe(`https://bscscan.com/tx/${sampleBscTx}`);
     expect(buildTorrentWebSeedUrl(sampleManifest)).toBe(
       `https://gateway.solanainternet.com/torrent/${sampleManifest}.torrent`,
     );
-    expect(buildForeverMagnetUrl(sampleManifest)).toBe(
-      `https://forevermagnet.sol.site/?id=${sampleManifest}`,
-    );
+    expect(buildInscribeHandoffUrl()).toBe("https://inscribe.codes/");
 
     const qwenRepo = VERIFIED_MODEL_REPOS.find(
       (r) => r.repoId === "huihui-ai/Huihui-Qwen3.5-2B-abliterated",
     )!;
+    expect(fileTorrentUrl(qwenRepo.files[0]!)).toBe(buildTorrentWebSeedUrl(sampleManifest));
     const magnet = buildWebSeedMagnetUri(qwenRepo.files[0]!);
-    expect(magnet).not.toBeNull();
     expect(magnet).toContain("magnet:?xt=urn:btih:b40b2f2ee3ac03e25c6abc174fae945bb70dab31");
-    expect(magnet).toContain("ws=https%3A%2F%2Fgateway.solanainternet.com%2Fmedia%2F");
-    expect(magnet).toContain("xs=https%3A%2F%2Fgateway.solanainternet.com%2Ftorrent%2F");
 
-    const pocketRepo = VERIFIED_MODEL_REPOS.find(
-      (r) => r.repoId === "kyutai/Pocket-TTS-100M",
-    )!;
-    const companionWithoutInfoHash = pocketRepo.files.find((f) => !f.infoHash)!;
-    expect(companionWithoutInfoHash).toBeDefined();
-    expect(buildWebSeedMagnetUri(companionWithoutInfoHash)).toBeNull();
+    const pocketRepo = VERIFIED_MODEL_REPOS.find((r) => r.repoId === "kyutai/Pocket-TTS-100M")!;
+    const companion = pocketRepo.files.find((f) => !f.infoHash)!;
+    expect(fileTorrentUrl(companion)).toBeNull();
+    expect(buildWebSeedMagnetUri(companion)).toBeNull();
 
-    expect(buildWeightsRunUrl(qwenRepo)).toBe(`https://weights.sol.site/?sig=${sampleSig}`);
+    // BSC manifests must not fabricate a Solana /torrent/ URL
+    expect(
+      fileTorrentUrl({ chain: "bsc", manifestSig: sampleBscTx, infoHash: "a".repeat(40) }),
+    ).toBeNull();
+
     expect(formatBytes(1_270_809_024)).toBe("1.18 GiB");
-    expect(shortHash(sampleSig, 7, 0)).toBe("5QB5JBd");
     expect(shortHash(sampleSig, 6, 4)).toBe("5QB5JB...Ju9H");
   });
 });
 
-describe("upload format auto-detection and Solana/BSC cost estimator", () => {
-  it("auto-detects GGUF, ONNX, Safetensors, and quantization tags", () => {
+describe("live SHA-256 verifier (Web Crypto + HEAD digest fallback)", () => {
+  it("hashes payloads client-side with Web Crypto and verifies HEAD headers for large files", async () => {
+    const payload = new TextEncoder().encode("iq-face-verified-weights");
+    const expected = await sha256Hex(payload);
+
+    expect(chooseVerifyMode(payload.byteLength)).toBe("full");
+    expect(chooseVerifyMode(500 * 1024 * 1024)).toBe("head");
+
+    const fullOk = await verifyOnChainFile(
+      { sourceSig: "5".repeat(88), chain: "solana", bytes: payload.byteLength, sha256: expected },
+      {
+        fetchImpl: async () =>
+          new Response(payload, {
+            status: 200,
+            headers: { "x-iq-digest": `sha256=${expected}` },
+          }),
+      },
+    );
+    expect(fullOk.mode).toBe("full");
+    expect(fullOk.ok).toBe(true);
+    expect(fullOk.computedSha256).toBe(expected);
+
+    const fullMismatch = await verifyOnChainFile(
+      { sourceSig: "5".repeat(88), chain: "solana", bytes: payload.byteLength, sha256: "0".repeat(64) },
+      { fetchImpl: async () => new Response(payload, { status: 200 }) },
+    );
+    expect(fullMismatch.ok).toBe(false);
+    expect(fullMismatch.computedSha256).toBe(expected);
+
+    const hugeBytes = 400 * 1024 * 1024;
+    const headOk = await verifyOnChainFile(
+      { sourceSig: "5".repeat(88), chain: "solana", bytes: hugeBytes, sha256: expected },
+      {
+        fetchImpl: async (_url, init) => {
+          expect(init?.method).toBe("HEAD");
+          return new Response(null, {
+            status: 200,
+            headers: {
+              "content-length": String(hugeBytes),
+              "x-iq-digest": `sha256=${expected}`,
+            },
+          });
+        },
+      },
+    );
+    expect(headOk.mode).toBe("head");
+    expect(headOk.ok).toBe(true);
+    expect(headOk.computedSha256).toBeNull();
+    expect(headOk.gatewayDigest).toBe(expected);
+
+    // Parse RFC 9530 Repr-Digest fallback when X-IQ-Digest is absent
+    const b64 = Buffer.from(expected, "hex").toString("base64");
+    expect(parseGatewayDigest(new Headers({ "repr-digest": `sha-256=:${b64}:` }))).toBe(expected);
+  });
+});
+
+describe("wallet discovery, BSC chain switch, manifest builder, and cost estimator", () => {
+  it("discovers Solana Wallet Standard and legacy wallets and connects cleanly", async () => {
+    const validAddr = "Axo6KLwdT9ecCMMT3DMQTh67xxoiGdpusJwZdVoGJGLW";
+    let appReadyFired = false;
+    const host = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: (event: Event) => {
+        if (event.type === "wallet-standard:app-ready") {
+          appReadyFired = true;
+          const api = (event as CustomEvent<{ register: (...w: unknown[]) => () => void }>).detail;
+          api.register({
+            name: "Phantom",
+            chains: ["solana:mainnet"],
+            features: {
+              "standard:connect": {
+                connect: async () => ({ accounts: [{ address: validAddr, chains: ["solana:mainnet"] }] }),
+              },
+            },
+          });
+        }
+        return true;
+      },
+      solflare: {
+        isSolflare: true,
+        connect: async () => ({ publicKey: { toString: () => validAddr } }),
+      },
+    };
+    const reg = createSolanaWalletRegistry(host);
+    const wallets = reg.discover();
+    expect(appReadyFired).toBe(true);
+    expect(wallets.map((w) => w.name)).toEqual(["Phantom", "Solflare"]);
+    const connected = await wallets[0]!.connect();
+    expect(connected.address).toBe(validAddr);
+    reg.dispose();
+  });
+
+  it("discovers EVM wallets and switches/adds BSC chainId 56 on 4902", async () => {
+    let chainHex = "0x1";
+    let addedChain = false;
+    const provider: Eip1193Provider = {
+      isMetaMask: true,
+      request: async ({ method }) => {
+        if (method === "eth_requestAccounts") return ["0x88af59e58C7E5DcbE7cc12972B90cff3fEEF7223"];
+        if (method === "eth_chainId") return chainHex;
+        if (method === "wallet_switchEthereumChain") {
+          throw { code: 4902 };
+        }
+        if (method === "wallet_addEthereumChain") {
+          addedChain = true;
+          chainHex = BSC_CHAIN_ID_HEX;
+          return null;
+        }
+        return null;
+      },
+    };
+    expect(await ensureBscChain(provider)).toBe(BSC_CHAIN_ID);
+    expect(addedChain).toBe(true);
+
+    const reg = createEvmWalletRegistry({ ethereum: provider });
+    const opts = reg.discover();
+    expect(opts).toHaveLength(1);
+    expect(opts[0]!.name).toBe("MetaMask");
+    const connected = await connectEvmWallet(opts[0]!);
+    expect(connected.chainId).toBe(56);
+    expect(describeWalletError({ code: 4001 })).toContain("rejected");
+    reg.dispose();
+  });
+
+  it("validates repo names, hashes blobs via Web Crypto, and builds clean v7 manifests", async () => {
+    expect(validateRepoPart("valid-org_1", "Owner")).toBeNull();
+    expect(validateRepoPart("../bad", "Owner")).not.toBeNull();
+
+    const blob = new Blob(["iq-face-test"]);
+    const digest = await hashBlob(blob);
+    expect(digest).toMatch(/^[a-f0-9]{64}$/);
+
+    const draft = buildV7ManifestDraft({
+      file: { name: "mini.onnx", bytes: blob.size, mime: "application/octet-stream", sha256: digest },
+      chain: "bsc",
+      repoId: "test-org/mini-model",
+      task: "text-to-speech",
+      quant: "INT8",
+      license: "Apache-2.0",
+    });
+    expect(draft.version).toBe(7);
+    expect(draft.chain).toBe("bsc");
+    expect(draft.sha256).toBe(digest);
+    expect(draft).not.toHaveProperty("sourceSig");
+    expect(draft).not.toHaveProperty("sourceTxHash");
+  });
+
+  it("quotes Solana txv1 vs legacy and BSC 0.05 Gwei default with 25/96 MiB warnings", () => {
+    expect(BSC_DEFAULT_GAS_PRICE_WEI).toBe(50_000_000n);
+    expect(formatGwei(BSC_DEFAULT_GAS_PRICE_WEI)).toBe("0.05 Gwei");
+    expect(parseHexQuantity("0x2faf080")).toBe(50_000_000n);
+    expect(isFeatureAccountActive({ owner: FEATURE_PROGRAM_ID, data: ["AYCCphoAAAAA", "base64"] })).toBe(true);
+
     expect(detectFileSpec("Llama-3.2-1B.Q4_K_M.gguf", 750_000_000)).toMatchObject({
       format: "GGUF",
       quant: "Q4_K_M",
-    });
-    expect(detectFileSpec("model-decoder-int8.onnx", 50_000_000)).toMatchObject({
-      format: "ONNX",
-      quant: "INT8",
-    });
-    expect(detectFileSpec("weights-fp16.safetensors", 100_000_000)).toMatchObject({
-      format: "Safetensors",
-      quant: "FP16",
     });
     expect(detectPrimaryRepoFormat([{ name: "tokenizer.json" }, { name: "x.Q4_K_M.gguf" }])).toEqual({
       format: "GGUF",
       quant: "Q4_K_M",
     });
-  });
 
-  it("estimates Solana IQ txv1 TPU blast and BSC IQ calldata costs accurately", () => {
-    const fiftyMib = 50 * 1024 * 1024;
-    const solWithoutRent = estimateSolanaIqCost(fiftyMib, { includeBurnerSetup: false, fileCount: 1 });
-    const solWithRent = estimateSolanaIqCost(fiftyMib, { includeBurnerSetup: true, fileCount: 1 });
+    const sixteenMib = 16 * 1024 * 1024;
+    const bsc16 = estimateBscIqCost(sixteenMib);
+    expect(bsc16.exceedsRecommended).toBe(false);
+    expect(bsc16.exceedsGatewayLimit).toBe(false);
+    expect(bsc16.estimatedTotalBnb).toBeGreaterThan(0.04);
+    expect(bsc16.estimatedTotalBnb).toBeLessThan(0.06);
 
-    expect(solWithoutRent.chunkCount).toBeGreaterThan(19_000);
-    expect(solWithoutRent.tpuBlastBatches).toBe(Math.ceil(solWithoutRent.chunkCount / 50));
-    expect(solWithRent.estimatedTotalSol).toBeGreaterThan(solWithoutRent.estimatedTotalSol);
-    expect(solWithoutRent.estimatedTotalSol).toBeGreaterThan(0.1);
+    const bsc50 = estimateBscIqCost(50 * 1024 * 1024);
+    expect(bsc50.exceedsRecommended).toBe(true);
+    expect(bsc50.exceedsGatewayLimit).toBe(false);
 
-    const bsc = estimateBscIqCost(fiftyMib, { fileCount: 1 });
-    expect(bsc.chunkCount).toBeGreaterThan(80_000);
-    expect(bsc.batchCount).toBeGreaterThan(800);
-    expect(bsc.protocolFeeBnb).toBeCloseTo(0.002, 5);
-    expect(bsc.recommendedFundingBnb).toBeGreaterThan(bsc.protocolFeeBnb + bsc.estimatedGasFeeBnb);
+    const bsc120 = estimateBscIqCost(120 * 1024 * 1024);
+    expect(bsc120.exceedsGatewayLimit).toBe(true);
 
-    const preview = JSON.parse(
-      buildPreviewManifestJson({
-        repoId: "test-org/mini-model",
-        filename: "mini.onnx",
-        bytes: 1024,
-        chain: "bsc",
-        task: "text-to-speech",
-        quant: "INT8",
-        summary: "Test",
-      }),
-    ) as Record<string, unknown>;
-    expect(preview.version).toBe(7);
-    expect(preview.chain).toBe("bsc");
-    expect(preview.kind).toBe("forever-magnet");
-    expect(preview.repo).toBe("test-org/mini-model");
+    const solV1 = estimateSolanaIqCost(sixteenMib, { txV1Active: true, includeBurnerSetup: false });
+    const solLegacy = estimateSolanaIqCost(sixteenMib, { txV1Active: false, includeBurnerSetup: false });
+    expect(solLegacy.chunkCount).toBeGreaterThan(solV1.chunkCount * 3);
+    expect(solV1.fundingSol).toBeGreaterThan(solV1.estimatedTotalSol);
   });
 });

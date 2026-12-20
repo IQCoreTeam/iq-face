@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { TASK_METADATA, TASK_ORDER } from "../data/verified-catalog.ts";
 import { countActiveFilters } from "../lib/filters.ts";
 import type {
@@ -10,7 +10,7 @@ import type {
   SidebarTab,
   TaskId,
 } from "../types.ts";
-import { BoltIcon, ShieldCheckIcon, TaskIcon } from "./Icons.tsx";
+import { ShieldCheckIcon, TaskIcon } from "./Icons.tsx";
 
 interface SidebarProps {
   readonly filters: CatalogFilterState;
@@ -33,10 +33,10 @@ const SIDEBAR_TABS: readonly { id: SidebarTab; label: string }[] = [
 const FORMAT_OPTIONS: readonly ModelFormat[] = ["GGUF", "ONNX"];
 const QUANT_OPTIONS: readonly QuantTag[] = ["INT8", "Q4_K_M", "Q4", "Q8"];
 const APP_OPTIONS: readonly RuntimeAppId[] = [
-  "weights.sol",
-  "Forever Magnet",
   "llama.cpp",
   "ONNX Runtime",
+  "WebGPU",
+  "WASM",
 ];
 const PARAM_STOPS = [50, 100, 350, 500, 1000, 3000] as const;
 const PARAM_STOP_LABELS = ["<50M", "100M", "350M", "500M", "1B", "2B+"] as const;
@@ -52,6 +52,15 @@ export function Sidebar({
 }: SidebarProps) {
   const [activeTab, setActiveTab] = useState<SidebarTab>("main");
   const activeCount = countActiveFilters(filters);
+
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onCloseMobile();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileOpen, onCloseMobile]);
 
   const currentStopIndex = Math.max(
     0,
@@ -211,8 +220,8 @@ export function Sidebar({
       )}
 
       {showApps && (
-        <section className="sidebar-section" aria-label="Apps and Runtimes">
-          <h2 className="sidebar-heading">Apps</h2>
+        <section className="sidebar-section" aria-label="Runtimes">
+          <h2 className="sidebar-heading">Runtimes</h2>
           <div className="pill-wrap">
             {APP_OPTIONS.map((app) => {
               const active = filters.app === app;
@@ -224,11 +233,6 @@ export function Sidebar({
                   aria-pressed={active}
                   onClick={() => onUpdateFilters({ app: active ? null : app })}
                 >
-                  {app === "weights.sol" && (
-                    <span className="pill-bolt">
-                      <BoltIcon size={12} />
-                    </span>
-                  )}
                   <span className="pill-label">{app}</span>
                 </button>
               );
