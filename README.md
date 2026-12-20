@@ -1,5 +1,7 @@
 # IQ Face
 
+> **Note for Zo:** Use this, fork it, take parts, make it public, or scrap it. Do whatever you want with it.
+
 On-chain AI model hub powered by IQ (Solana + BNB Smart Chain). Reads live permanently inscribed weights from the IQ on-chain index, groups multi-file pipelines into Hugging Face-style model repositories, streams binaries over HTTP Range from the IQ Gateway, verifies SHA-256 hashes directly in the browser with Web Crypto, and exports BitTorrent WebSeed `.torrent` files.
 
 See [ONCHAIN_HF_OUTLINE.md](./ONCHAIN_HF_OUTLINE.md) for the full architecture outline, shared v7 manifest schema, and measured Solana vs BSC cost benchmark.
