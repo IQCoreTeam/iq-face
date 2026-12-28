@@ -1,5 +1,5 @@
 import { TASK_METADATA } from "../data/verified-catalog.ts";
-import { fileTorrentUrl, formatBytes, formatRelativeTime } from "../lib/links.ts";
+import { fileTorrentUrl, formatBytes, formatRelativeTime, gatewayHost } from "../lib/links.ts";
 import type {
   CatalogFilterState,
   LiveSyncStatus,
@@ -147,7 +147,7 @@ export function ModelCatalog({
           </h2>
           <p className="empty-catalog-desc">
             {filters.chain === "bsc"
-              ? "IQ Face reads live BSC rows from iq6900-codein-feed-v1 / global-feed via gateway.solanainternet.com (?network=bsc). Estimate BSC costs or prepare a v7 manifest."
+              ? `IQ Face reads live BSC rows from iq6900-codein-feed-v1 / global-feed via ${gatewayHost(syncStatus.gatewayUrl)} (?network=bsc) with multi-gateway failover. Estimate BSC costs or prepare a v7 manifest.`
               : "Clear an active filter or search by filename, architecture, or task."}
           </p>
           <div className="empty-catalog-actions">

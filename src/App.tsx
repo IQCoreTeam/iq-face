@@ -4,7 +4,7 @@ import { buildDatasetCatalog } from "./lib/datasets.ts";
 import { DEFAULT_FILTERS, filterAndSortRepos } from "./lib/filters.ts";
 import { fetchLiveOnChainCatalog } from "./lib/gateway.ts";
 import { buildGroupedModelCatalog } from "./lib/grouping.ts";
-import { DEFAULT_GATEWAY, INSCRIBE_CODES_URL, IQ_LABS_URL } from "./lib/links.ts";
+import { DEFAULT_GATEWAY, GATEWAY_POOL, gatewayHost, INSCRIBE_CODES_URL, IQ_LABS_URL } from "./lib/links.ts";
 import {
   buildRouteSearch,
   buildRouteTitle,
@@ -84,7 +84,7 @@ function AppInner() {
     solanaRowCount: 0,
     bscRowCount: 0,
     lastSyncedAt: null,
-    message: "Syncing live IQ index from gateway.solanainternet.com...",
+    message: `Syncing live IQ index via ${gatewayHost(DEFAULT_GATEWAY)} (${GATEWAY_POOL.length} gateways)...`,
   });
 
   const routeRef = useRef(route);
@@ -130,7 +130,7 @@ function AppInner() {
     setSyncStatus((prev) => ({
       ...prev,
       state: "syncing",
-      message: "Syncing live IQ index from gateway.solanainternet.com...",
+      message: `Syncing live IQ index via ${gatewayHost(DEFAULT_GATEWAY)} (${GATEWAY_POOL.length} gateways)...`,
     }));
     try {
       const result = await fetchLiveOnChainCatalog({ signal });
@@ -138,14 +138,14 @@ function AppInner() {
       if (result.ok) {
         const combined = [...result.solanaRows, ...result.bscRows];
         setLiveRows(combined);
-        const host = new URL(result.gatewayUsed).hostname;
+        const host = gatewayHost(result.gatewayUsed);
         setSyncStatus({
           state: "live",
           gatewayUrl: result.gatewayUsed,
           solanaRowCount: result.solanaRows.length,
           bscRowCount: result.bscRows.length,
           lastSyncedAt: Date.now(),
-          message: `Live on-chain index: ${host} (${result.solanaRows.length} Solana rows · ${result.bscRows.length} BSC rows)`,
+          message: `Live on-chain index: ${host}${result.failedOver ? " (failover)" : ""} (${result.solanaRows.length} Solana rows · ${result.bscRows.length} BSC rows)`,
         });
       } else {
         setSyncStatus({
@@ -154,7 +154,7 @@ function AppInner() {
           solanaRowCount: 0,
           bscRowCount: 0,
           lastSyncedAt: Date.now(),
-          message: `Verified Solana IQ snapshot ready (${VERIFIED_MODEL_REPOS.length} repos · gateway offline)`,
+          message: `Verified Solana IQ snapshot ready (${VERIFIED_MODEL_REPOS.length} repos · gateways offline)`,
         });
       }
     } catch {
@@ -344,6 +344,7 @@ function AppInner() {
             repo={selectedRepo}
             activeTab={route.tab}
             selectedFileName={route.file}
+            activeGateway={syncStatus.gatewayUrl}
             isLiked={likedRepos.has(selectedRepo.repoId)}
             onTabChange={handleRepoTabChange}
             onSelectFile={handleSelectFile}
@@ -381,6 +382,7 @@ function AppInner() {
             datasets={allDatasets}
             selectedDataset={selectedDataset}
             selectedFileName={route.file}
+            activeGateway={syncStatus.gatewayUrl}
             query={filters.query}
             chainFilter={filters.chain}
             onSelectDataset={handleSelectDataset}
@@ -408,7 +410,7 @@ function AppInner() {
               inscribe.codes
             </a>
             <span className="meta-dot" aria-hidden="true">·</span>
-            <a href={`${DEFAULT_GATEWAY}/health`} target="_blank" rel="noopener noreferrer">
+            <a href={`${syncStatus.gatewayUrl}/health`} target="_blank" rel="noopener noreferrer">
               gateway health
             </a>
           </div>

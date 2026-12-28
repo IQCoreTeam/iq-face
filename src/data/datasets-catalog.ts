@@ -3,7 +3,7 @@ import type { ModelFileEntry } from "../types.ts";
 /**
  * Curated non-model datasets whose every file was inscribed on Solana IQ.
  * Byte lengths and SHA-256 digests match the gateway's X-IQ-Digest headers for
- * each source signature (checked against gateway.solanainternet.com/media/<sig>).
+ * each source signature (checked against IQ Gateway /media/<sig>).
  */
 
 const SIGNER_MAIN = "Axo6KLwdT9ecCMMT3DMQTh67xxoiGdpusJwZdVoGJGLW";

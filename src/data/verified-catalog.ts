@@ -120,7 +120,7 @@ export const VERIFIED_MODEL_REPOS: readonly ModelRepo[] = [
     modelCardNotes: [
       "Inscribed as a single permanent Solana IQ Code-In v1 session (1,270,809,024 bytes) with full SHA-256 verification.",
       "Chat and Thinking mode run in the browser through llama.cpp compiled to WASM (wllama), multi-threaded.",
-      "Streamable via HTTP Range requests from gateway.solanainternet.com or standard BitTorrent WebSeed clients.",
+      "Streamable via HTTP Range requests from configured IQ Gateways (with automatic multi-gateway failover) or standard BitTorrent WebSeed clients.",
     ],
     files: [
       {

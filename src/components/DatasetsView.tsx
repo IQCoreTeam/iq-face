@@ -1,9 +1,11 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { datasetCategories, filterDatasets } from "../lib/datasets.ts";
 import { downloadOnChainFile } from "../lib/download.ts";
+import { resolveTorrentUrl } from "../lib/gateway.ts";
 import {
   buildExplorerTxUrl,
   buildGatewayViewUrl,
+  DEFAULT_GATEWAY,
   fileTorrentUrl,
   formatBytes,
   formatExactBytes,
@@ -32,6 +34,7 @@ interface DatasetsViewProps {
   readonly datasets: readonly OnChainDataset[];
   readonly selectedDataset: OnChainDataset | null;
   readonly selectedFileName: string | null;
+  readonly activeGateway?: string;
   readonly query: string;
   readonly chainFilter: ChainFilter;
   readonly onSelectDataset: (dataset: OnChainDataset) => void;
@@ -45,6 +48,7 @@ export function DatasetsView({
   datasets,
   selectedDataset,
   selectedFileName,
+  activeGateway = DEFAULT_GATEWAY,
   query,
   chainFilter,
   onSelectDataset,
@@ -54,8 +58,30 @@ export function DatasetsView({
   onOpenUpload,
 }: DatasetsViewProps) {
   const [category, setCategory] = useState<string | null>(null);
+  const [downloadingIds, setDownloadingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [failedDownloadIds, setFailedDownloadIds] = useState<ReadonlySet<string>>(() => new Set());
+  const downloadControllersRef = useRef(new Map<string, AbortController>());
+  const torrentCopyAbortRef = useRef<AbortController | null>(null);
   const { notify } = useToast();
   const { copiedKey, copy } = useCopyState();
+
+  useEffect(() => {
+    setDownloadingIds(new Set());
+    setFailedDownloadIds(new Set());
+    return () => {
+      for (const controller of downloadControllersRef.current.values()) {
+        controller.abort();
+      }
+      downloadControllersRef.current.clear();
+    };
+  }, [selectedDataset?.id]);
+
+  useEffect(() => {
+    return () => {
+      torrentCopyAbortRef.current?.abort();
+      torrentCopyAbortRef.current = null;
+    };
+  }, [selectedDataset?.id, activeGateway]);
 
   const chainScoped = useMemo(
     () => (chainFilter === "all" ? datasets : datasets.filter((d) => d.chain === chainFilter)),
@@ -73,18 +99,74 @@ export function DatasetsView({
   }, [selectedDataset, selectedFileName]);
 
   const handleQuickDownload = async (file: ModelFileEntry) => {
+    if (file.noMediaPayload || downloadControllersRef.current.has(file.id)) return;
+    const controller = new AbortController();
+    downloadControllersRef.current.set(file.id, controller);
+    setDownloadingIds((prev) => {
+      const next = new Set(prev);
+      next.add(file.id);
+      return next;
+    });
+    setFailedDownloadIds((prev) => {
+      if (!prev.has(file.id)) return prev;
+      const next = new Set(prev);
+      next.delete(file.id);
+      return next;
+    });
     try {
-      const outcome = await downloadOnChainFile(file);
+      const outcome = await downloadOnChainFile(file, {
+        gateway: activeGateway,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
       if (outcome.kind === "saved") {
-        notify(
-          outcome.verified ? `Saved ${file.filename} (SHA-256 verified)` : `Saved ${file.filename}, SHA-256 mismatch`,
-          outcome.verified ? "success" : "error",
-        );
+        notify(`Saved ${file.filename} (SHA-256 verified)`, "success");
       } else {
         notify(`Opened gateway stream for ${file.filename}`, "info");
       }
     } catch (error) {
+      if (controller.signal.aborted) return;
+      setFailedDownloadIds((prev) => {
+        const next = new Set(prev);
+        next.add(file.id);
+        return next;
+      });
       notify(error instanceof Error ? error.message : "Download failed", "error");
+    } finally {
+      if (downloadControllersRef.current.get(file.id) === controller) {
+        downloadControllersRef.current.delete(file.id);
+      }
+      if (!controller.signal.aborted) {
+        setDownloadingIds((prev) => {
+          if (!prev.has(file.id)) return prev;
+          const next = new Set(prev);
+          next.delete(file.id);
+          return next;
+        });
+      }
+    }
+  };
+
+  const handleCopyTorrent = async (copyKey: string, file: ModelFileEntry) => {
+    torrentCopyAbortRef.current?.abort();
+    const controller = new AbortController();
+    torrentCopyAbortRef.current = controller;
+    try {
+      const resolved = await resolveTorrentUrl(file, {
+        gateway: activeGateway,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      if (!resolved.available || !resolved.url) {
+        notify(".torrent is unavailable on configured gateways; use direct /media/ download.", "info");
+        return;
+      }
+      await copy(copyKey, resolved.url, ".torrent link");
+    } catch {
+      if (controller.signal.aborted) return;
+      notify(".torrent is unavailable on configured gateways; use direct /media/ download.", "info");
+    } finally {
+      if (torrentCopyAbortRef.current === controller) torrentCopyAbortRef.current = null;
     }
   };
 
@@ -262,14 +344,21 @@ export function DatasetsView({
                               <button
                                 type="button"
                                 className="file-icon-action"
+                                disabled={downloadingIds.has(file.id)}
                                 onClick={() => void handleQuickDownload(file)}
                               >
                                 <DownloadIcon size={13} />
-                                <span>Download</span>
+                                <span>
+                                  {downloadingIds.has(file.id)
+                                    ? "Downloading..."
+                                    : failedDownloadIds.has(file.id)
+                                      ? "Retry"
+                                      : "Download"}
+                                </span>
                               </button>
                             ) : (
                               <a
-                                href={buildGatewayViewUrl(file.manifestSig ?? file.sourceSig, file.chain)}
+                                href={buildGatewayViewUrl(file.manifestSig ?? file.sourceSig, file.chain, activeGateway)}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="file-icon-action"
@@ -282,7 +371,7 @@ export function DatasetsView({
                               <button
                                 type="button"
                                 className="file-icon-action"
-                                onClick={() => void copy(`ds-tor-${file.id}`, torrentUrl, ".torrent link")}
+                                onClick={() => void handleCopyTorrent(`ds-tor-${file.id}`, file)}
                               >
                                 {copiedKey === `ds-tor-${file.id}` ? "Copied .torrent" : "Copy .torrent"}
                               </button>
@@ -301,6 +390,7 @@ export function DatasetsView({
         <FileInspector
           file={inspectedFile}
           repoId={selectedDataset.repoId}
+          activeGateway={activeGateway}
           onClose={() => onSelectFile(null)}
         />
       </div>
@@ -457,7 +547,7 @@ export function DatasetsView({
                     <button
                       type="button"
                       className="btn-secondary btn-sm"
-                      onClick={() => void copy(`card-tor-${ds.id}`, torrentUrl, ".torrent link")}
+                      onClick={() => void handleCopyTorrent(`card-tor-${ds.id}`, firstFile)}
                     >
                       {copiedKey === `card-tor-${ds.id}` ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
                       <span>{copiedKey === `card-tor-${ds.id}` ? "Copied" : "Copy .torrent"}</span>

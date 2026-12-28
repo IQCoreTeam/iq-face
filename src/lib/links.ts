@@ -1,7 +1,9 @@
 import type { ChainId, ModelFileEntry } from "../types.ts";
 
-export const DEFAULT_GATEWAY = "https://gateway.solanainternet.com";
-export const FALLBACK_GATEWAY = "https://gateway.iqlabs.dev";
+export const DEFAULT_GATEWAY_POOL: readonly string[] = [
+  "https://gateway.iqlabs.dev",
+  "https://gateway.solanainternet.com",
+];
 export const SOLANA_BOARD_PDA = "H1jcnTCaMhN6fsT81QyvpBLiNfXeeGn8j2LGTNHsd3f4";
 export const BSC_IQ_CONTRACT = "0x88af59e58C7E5DcbE7cc12972B90cff3fEEF7223";
 export const BSC_DB_ROOT = "iq6900-codein-feed-v1";
@@ -18,6 +20,60 @@ const INFOHASH_RE = /^[a-f0-9]{40}$/i;
 
 export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
+}
+
+function parseHttpGatewayUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = normalizeBaseUrl(raw);
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return normalizeBaseUrl(parsed.href);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the ordered multi-gateway pool from Vite env vars (`VITE_IQ_GATEWAY_URL`
+ * and optional comma-separated `VITE_IQ_GATEWAY_FALLBACKS`), always appending the
+ * default multi-domain pool so the hub never depends on a single gateway domain.
+ */
+export function resolveGatewayPool(
+  env: {
+    readonly VITE_IQ_GATEWAY_URL?: string;
+    readonly VITE_IQ_GATEWAY_FALLBACKS?: string;
+  } = import.meta.env ?? {},
+): readonly string[] {
+  const pool: string[] = [];
+  const push = (raw: string | undefined) => {
+    const valid = parseHttpGatewayUrl(raw);
+    if (valid && !pool.includes(valid)) pool.push(valid);
+  };
+
+  push(env.VITE_IQ_GATEWAY_URL);
+  if (typeof env.VITE_IQ_GATEWAY_FALLBACKS === "string") {
+    for (const part of env.VITE_IQ_GATEWAY_FALLBACKS.split(",")) {
+      push(part);
+    }
+  }
+  for (const fallback of DEFAULT_GATEWAY_POOL) {
+    push(fallback);
+  }
+  return pool;
+}
+
+export const GATEWAY_POOL: readonly string[] = resolveGatewayPool();
+export const DEFAULT_GATEWAY = GATEWAY_POOL[0]!;
+export const FALLBACK_GATEWAY = GATEWAY_POOL[1] ?? DEFAULT_GATEWAY_POOL[1]!;
+
+export function gatewayHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
 }
 
 export function isValidSolanaSig(value: unknown): value is string {
@@ -86,6 +142,7 @@ export function fileTorrentUrl(
 export function buildWebSeedMagnetUri(
   file: Pick<ModelFileEntry, "filename" | "sourceSig" | "manifestSig" | "infoHash" | "chain">,
   gateway = DEFAULT_GATEWAY,
+  torrentGateway: string | null | undefined = gateway,
 ): string | null {
   if (!file.infoHash || !isValidInfoHash(file.infoHash)) {
     return null;
@@ -93,8 +150,13 @@ export function buildWebSeedMagnetUri(
   const infoHash = file.infoHash.toLowerCase();
   const ws = buildGatewayMediaUrl(file.sourceSig, file.chain, gateway);
   const params = new URLSearchParams({ dn: file.filename, ws });
-  if (file.chain === "solana" && file.manifestSig && isValidSolanaSig(file.manifestSig)) {
-    const origin = normalizeBaseUrl(gateway);
+  if (
+    torrentGateway &&
+    file.chain === "solana" &&
+    file.manifestSig &&
+    isValidSolanaSig(file.manifestSig)
+  ) {
+    const origin = normalizeBaseUrl(torrentGateway);
     params.set("tr", `${origin}/announce/${encodeURIComponent(file.manifestSig.trim())}`);
     params.set("xs", buildTorrentWebSeedUrl(file.manifestSig, origin));
   }

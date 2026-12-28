@@ -1,5 +1,13 @@
 import type { OnChainSpace } from "../types.ts";
-import { DEFAULT_GATEWAY, FALLBACK_GATEWAY, INSCRIBE_CODES_URL, IQ_LABS_URL } from "../lib/links.ts";
+import {
+  DEFAULT_GATEWAY,
+  GATEWAY_POOL,
+  gatewayHost,
+  INSCRIBE_CODES_URL,
+  IQ_LABS_URL,
+} from "../lib/links.ts";
+
+const FALLBACK_HOSTS = GATEWAY_POOL.slice(1).map(gatewayHost);
 
 export const VERIFIED_SPACES: readonly OnChainSpace[] = [
   {
@@ -41,19 +49,22 @@ export const VERIFIED_SPACES: readonly OnChainSpace[] = [
   {
     id: "iq-gateway",
     org: "IQCoreTeam",
-    name: "gateway.solanainternet.com",
+    name: gatewayHost(DEFAULT_GATEWAY),
     title: "IQ Gateway",
     tagline: "HTTP Range reads, /media/ streaming, .torrent WebSeeds and table indexing for IQ data.",
-    description: `Reads IQ sessions from Solana and BSC RPC and serves them over plain HTTP. Fallback host: ${new URL(FALLBACK_GATEWAY).host}.`,
+    description:
+      FALLBACK_HOSTS.length > 0
+        ? `Reads IQ sessions from Solana and BSC RPC over plain HTTP with automatic multi-gateway failover across ${FALLBACK_HOSTS.join(", ")}.`
+        : "Reads IQ sessions from Solana and BSC RPC and serves them over plain HTTP.",
     url: `${DEFAULT_GATEWAY}/health`,
     runtime: "Rust gateway",
     chainLabel: "Solana + BSC",
     status: "Infrastructure",
     accentColor: "#34d399",
     highlights: [
-      "GET /media/<sig> with Range and X-IQ-Digest",
-      "GET /table/<pda>/rows and ?network=bsc feeds",
-      "GET /torrent/<manifest>.torrent WebSeeds",
+      "GET /media/<sig> with Range, X-IQ-Digest and RFC 9530 Repr-Digest",
+      "GET /table/<pda>/rows and ?network=bsc feeds with automatic failover",
+      "GET /torrent/<manifest>.torrent WebSeeds with graceful fallback",
     ],
   },
 ];
