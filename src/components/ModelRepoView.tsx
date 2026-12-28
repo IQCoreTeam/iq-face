@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { TASK_METADATA } from "../data/verified-catalog.ts";
 import { estimateSolanaIqCost } from "../lib/cost-estimator.ts";
 import { downloadOnChainFile } from "../lib/download.ts";
+import { resolveTorrentUrl } from "../lib/gateway.ts";
 import {
   BSC_DB_ROOT,
   BSC_IQ_CONTRACT,
@@ -14,12 +15,13 @@ import {
   buildSolscanAccountUrl,
   buildWebSeedMagnetUri,
   DEFAULT_GATEWAY,
-  FALLBACK_GATEWAY,
   fileTorrentUrl,
   formatBytes,
   formatExactBytes,
   formatRelativeTime,
   formatUtcDate,
+  GATEWAY_POOL,
+  gatewayHost,
   shortHash,
   SOLANA_BOARD_PDA,
 } from "../lib/links.ts";
@@ -47,6 +49,7 @@ interface ModelRepoViewProps {
   readonly repo: ModelRepo;
   readonly activeTab: RepoTab;
   readonly selectedFileName: string | null;
+  readonly activeGateway?: string;
   readonly isLiked: boolean;
   readonly onTabChange: (tab: RepoTab) => void;
   readonly onSelectFile: (filename: string | null) => void;
@@ -65,6 +68,7 @@ export function ModelRepoView({
   repo,
   activeTab,
   selectedFileName,
+  activeGateway = DEFAULT_GATEWAY,
   isLiked,
   onTabChange,
   onSelectFile,
@@ -77,6 +81,7 @@ export function ModelRepoView({
   const [popoverTab, setPopoverTab] = useState<"curl" | "js" | "torrent">("curl");
   const [useModelOpen, setUseModelOpen] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [torrentGateway, setTorrentGateway] = useState<string | null | "checking">("checking");
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const popoverRef = useRef<HTMLDivElement>(null);
   const { notify } = useToast();
@@ -112,13 +117,45 @@ export function ModelRepoView({
 
   const taskMeta = TASK_METADATA[repo.task];
   const primaryFile: ModelFileEntry = repo.files[0]!;
-  const primaryMediaUrl = buildGatewayMediaUrl(primaryFile.sourceSig, repo.chain);
+  const primaryMediaUrl = buildGatewayMediaUrl(primaryFile.sourceSig, repo.chain, activeGateway);
   const primaryTorrentFile = useMemo(
     () => repo.files.find((f) => fileTorrentUrl(f) !== null) ?? null,
     [repo.files],
   );
-  const primaryTorrentUrl = primaryTorrentFile ? fileTorrentUrl(primaryTorrentFile) : null;
-  const primaryMagnetUri = primaryTorrentFile ? buildWebSeedMagnetUri(primaryTorrentFile) : null;
+
+  useEffect(() => {
+    if (!primaryTorrentFile) {
+      setTorrentGateway(null);
+      return;
+    }
+    const controller = new AbortController();
+    setTorrentGateway("checking");
+    void resolveTorrentUrl(primaryTorrentFile, { gateway: activeGateway, signal: controller.signal })
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setTorrentGateway(res.available ? res.gateway : null);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setTorrentGateway(null);
+      });
+    return () => controller.abort();
+  }, [primaryTorrentFile, activeGateway]);
+
+  const liveTorrentGateway =
+    torrentGateway && torrentGateway !== "checking" ? torrentGateway : null;
+  const primaryTorrentUrl =
+    primaryTorrentFile && liveTorrentGateway
+      ? fileTorrentUrl(primaryTorrentFile, liveTorrentGateway)
+      : null;
+  const primaryMagnetUri =
+    primaryTorrentFile && liveTorrentGateway
+      ? buildWebSeedMagnetUri(primaryTorrentFile, liveTorrentGateway)
+      : null;
+  const fallbackGateways = useMemo(
+    () => GATEWAY_POOL.filter((gw) => gw !== activeGateway),
+    [activeGateway],
+  );
   const solStorageEstimate = useMemo(
     () =>
       estimateSolanaIqCost(
@@ -187,7 +224,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
   const handleDownloadFile = async (file: ModelFileEntry) => {
     setDownloadingId(file.id);
     try {
-      const outcome = await downloadOnChainFile(file);
+      const outcome = await downloadOnChainFile(file, { gateway: activeGateway });
       if (outcome.kind === "saved") {
         notify(
           outcome.verified ? `Saved ${file.filename} (SHA-256 verified)` : `Saved ${file.filename}, SHA-256 mismatch`,
@@ -455,7 +492,8 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                   via IQ Code-In. Indexed on board PDA{" "}
                   <code className="inline-mono">{shortHash(SOLANA_BOARD_PDA, 8, 6)}</code> and
                   served over HTTP Range from{" "}
-                  <code className="inline-mono">gateway.solanainternet.com</code>.
+                  <code className="inline-mono">{gatewayHost(activeGateway)}</code> with multi-gateway
+                  failover.
                 </span>
               </div>
 
@@ -788,7 +826,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                   <tbody>
                     {filteredFiles.map((file) => {
                       const explorerUrl = buildExplorerTxUrl(file.sourceSig, file.chain);
-                      const torrentUrl = fileTorrentUrl(file);
+                      const torrentUrl = liveTorrentGateway ? fileTorrentUrl(file, liveTorrentGateway) : null;
                       const isRowDownloading = downloadingId === file.id;
 
                       return (
@@ -924,22 +962,24 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                     </dd>
                   </div>
                   <div className="proof-dl-row">
-                    <dt>Primary IQ Gateway</dt>
+                    <dt>Active IQ Gateway</dt>
                     <dd className="mono-text break-all">
                       <a
-                        href={buildGatewayTableUrl(repo.chain, DEFAULT_GATEWAY)}
+                        href={buildGatewayTableUrl(repo.chain, activeGateway)}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="proof-link"
                       >
-                        {DEFAULT_GATEWAY}
+                        {activeGateway}
                       </a>
                     </dd>
                   </div>
-                  <div className="proof-dl-row">
-                    <dt>Fallback Gateway</dt>
-                    <dd className="mono-text break-all">{FALLBACK_GATEWAY}</dd>
-                  </div>
+                  {fallbackGateways.length > 0 && (
+                    <div className="proof-dl-row">
+                      <dt>Fallback Gateways</dt>
+                      <dd className="mono-text break-all">{fallbackGateways.join(", ")}</dd>
+                    </div>
+                  )}
                   <div className="proof-dl-row">
                     <dt>BSC Multichain Contract</dt>
                     <dd className="mono-text break-all">
@@ -994,7 +1034,8 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
               </h2>
               <div className="proof-files-list">
                 {repo.files.map((file) => {
-                  const torrentUrl = fileTorrentUrl(file);
+                  const hasTorrentManifest = fileTorrentUrl(file) !== null;
+                  const torrentUrl = liveTorrentGateway ? fileTorrentUrl(file, liveTorrentGateway) : null;
                   return (
                     <div key={file.id} className="proof-file-item">
                       <div className="proof-file-head">
@@ -1048,7 +1089,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                           <span>Verify SHA-256 live</span>
                         </button>
                         <a
-                          href={buildGatewayMediaUrl(file.sourceSig, file.chain)}
+                          href={buildGatewayMediaUrl(file.sourceSig, file.chain, activeGateway)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="btn-secondary btn-sm"
@@ -1057,7 +1098,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                           <ExternalLinkIcon size={11} />
                         </a>
                         <a
-                          href={buildGatewayViewUrl(file.manifestSig ?? file.sourceSig, file.chain)}
+                          href={buildGatewayViewUrl(file.manifestSig ?? file.sourceSig, file.chain, activeGateway)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="btn-secondary btn-sm"
@@ -1074,7 +1115,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                           <span>{file.chain === "solana" ? "Solscan Tx" : "BscScan Tx"}</span>
                           <ExternalLinkIcon size={11} />
                         </a>
-                        {torrentUrl && (
+                        {torrentUrl ? (
                           <a
                             href={torrentUrl}
                             target="_blank"
@@ -1083,7 +1124,9 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                           >
                             Download .torrent
                           </a>
-                        )}
+                        ) : hasTorrentManifest && torrentGateway === null ? (
+                          <span className="file-role-tag">.torrent unavailable</span>
+                        ) : null}
                       </div>
                     </div>
                   );
@@ -1097,6 +1140,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
       <FileInspector
         file={inspectedFile}
         repoId={repo.repoId}
+        activeGateway={activeGateway}
         onClose={() => onSelectFile(null)}
       />
     </div>

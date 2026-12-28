@@ -11,7 +11,13 @@ import {
 } from "../src/lib/cost-estimator.ts";
 import { buildDatasetCatalog, datasetCategories, filterDatasets } from "../src/lib/datasets.ts";
 import { countActiveFilters, DEFAULT_FILTERS, filterAndSortRepos } from "../src/lib/filters.ts";
-import { parseBscGatewayRows, parseSolanaGatewayRows } from "../src/lib/gateway.ts";
+import { downloadOnChainFile } from "../src/lib/download.ts";
+import {
+  fetchLiveOnChainCatalog,
+  parseBscGatewayRows,
+  parseSolanaGatewayRows,
+  resolveTorrentUrl,
+} from "../src/lib/gateway.ts";
 import { buildGroupedModelCatalog, inferCommunityGroupKey, isAiModelRow } from "../src/lib/grouping.ts";
 import {
   buildExplorerTxUrl,
@@ -21,8 +27,11 @@ import {
   buildInscribeHandoffUrl,
   buildTorrentWebSeedUrl,
   buildWebSeedMagnetUri,
+  DEFAULT_GATEWAY,
+  DEFAULT_GATEWAY_POOL,
   fileTorrentUrl,
   formatBytes,
+  resolveGatewayPool,
   shortHash,
   SOLANA_BOARD_PDA,
 } from "../src/lib/links.ts";
@@ -356,23 +365,28 @@ describe("gateway, explorer, and strict WebSeed link builders", () => {
   const sampleBscTx = "0x" + "ef".repeat(32);
 
   it("builds valid Solana and BSC gateway media, view, table, explorer, and WebSeed URLs", () => {
+    expect(DEFAULT_GATEWAY_POOL).toEqual([
+      "https://gateway.iqlabs.dev",
+      "https://gateway.solanainternet.com",
+    ]);
+    expect(DEFAULT_GATEWAY).toBe("https://gateway.iqlabs.dev");
     expect(buildGatewayMediaUrl(sampleSig, "solana")).toBe(
-      `https://gateway.solanainternet.com/media/${sampleSig}`,
+      `https://gateway.iqlabs.dev/media/${sampleSig}`,
     );
     expect(buildGatewayMediaUrl(sampleBscTx, "bsc")).toBe(
-      `https://gateway.solanainternet.com/media/${sampleBscTx}?network=bsc`,
+      `https://gateway.iqlabs.dev/media/${sampleBscTx}?network=bsc`,
     );
     expect(buildGatewayViewUrl(sampleManifest, "solana")).toBe(
-      `https://gateway.solanainternet.com/view/${sampleManifest}`,
+      `https://gateway.iqlabs.dev/view/${sampleManifest}`,
     );
     expect(buildGatewayTableUrl("solana")).toBe(
-      `https://gateway.solanainternet.com/table/${SOLANA_BOARD_PDA}/rows?limit=100`,
+      `https://gateway.iqlabs.dev/table/${SOLANA_BOARD_PDA}/rows?limit=100`,
     );
     expect(buildGatewayTableUrl("bsc")).toContain("network=bsc");
     expect(buildExplorerTxUrl(sampleSig, "solana")).toBe(`https://solscan.io/tx/${sampleSig}`);
     expect(buildExplorerTxUrl(sampleBscTx, "bsc")).toBe(`https://bscscan.com/tx/${sampleBscTx}`);
     expect(buildTorrentWebSeedUrl(sampleManifest)).toBe(
-      `https://gateway.solanainternet.com/torrent/${sampleManifest}.torrent`,
+      `https://gateway.iqlabs.dev/torrent/${sampleManifest}.torrent`,
     );
     expect(buildInscribeHandoffUrl()).toBe("https://inscribe.codes/");
 
@@ -451,6 +465,289 @@ describe("live SHA-256 verifier (Web Crypto + HEAD digest fallback)", () => {
     // Parse RFC 9530 Repr-Digest fallback when X-IQ-Digest is absent
     const b64 = Buffer.from(expected, "hex").toString("base64");
     expect(parseGatewayDigest(new Headers({ "repr-digest": `sha-256=:${b64}:` }))).toBe(expected);
+    // Reject conflicting X-IQ-Digest vs RFC 9530 Repr-Digest
+    expect(
+      parseGatewayDigest(
+        new Headers({
+          "x-iq-digest": `sha256=${"0".repeat(64)}`,
+          "repr-digest": `sha-256=:${b64}:`,
+        }),
+      ),
+    ).toBeNull();
+  });
+});
+
+describe("multi-gateway env config and automatic failover (415, 404, 5xx, network)", () => {
+  const sampleSig = "5QB5JBdH5ydaYJZYFx453xgZ8nswq14xgEF1HqG4spyDaJtbusTPjk4HJNSkhEWEo87w6zWWfXFPJ9yXZDF8Ju9H";
+  const sampleManifest = "4e5umH7JpNn4SJy5Z1uiQeVJz14BnLAwEagK9maSVCb2GAxbKhag5CFHYqMcXPAfdSjFVWoR2c2FuqSkrjtfMUpy";
+  const sampleInfoHash = "b40b2f2ee3ac03e25c6abc174fae945bb70dab31";
+
+  it("supports VITE_IQ_GATEWAY_URL and comma-separated VITE_IQ_GATEWAY_FALLBACKS with default pool safety net", () => {
+    expect(resolveGatewayPool({})).toEqual([
+      "https://gateway.iqlabs.dev",
+      "https://gateway.solanainternet.com",
+    ]);
+
+    expect(
+      resolveGatewayPool({
+        VITE_IQ_GATEWAY_URL: "https://custom.iq.example/",
+      }),
+    ).toEqual([
+      "https://custom.iq.example",
+      "https://gateway.iqlabs.dev",
+      "https://gateway.solanainternet.com",
+    ]);
+
+    expect(
+      resolveGatewayPool({
+        VITE_IQ_GATEWAY_URL: "https://gateway.solanainternet.com/",
+        VITE_IQ_GATEWAY_FALLBACKS: "https://mirror-a.example/, javascript:alert(1), https://gateway.iqlabs.dev",
+      }),
+    ).toEqual([
+      "https://gateway.solanainternet.com",
+      "https://mirror-a.example",
+      "https://gateway.iqlabs.dev",
+    ]);
+  });
+
+  it("fails over /media GET and HEAD verification on 415 and 5xx while verifying Repr-Digest identically", async () => {
+    const payload = new TextEncoder().encode("iq-multi-gateway-weights-binary");
+    const expected = await sha256Hex(payload);
+    const b64 = Buffer.from(expected, "hex").toString("base64");
+    const gateways = ["https://gateway.iqlabs.dev", "https://gateway.solanainternet.com"];
+
+    // 1. Primary returns 415 on binary /media GET -> fallback serves verified bytes with Repr-Digest.
+    const getHits: string[] = [];
+    const getRes = await verifyOnChainFile(
+      { sourceSig: sampleSig, chain: "solana", bytes: payload.byteLength, sha256: expected },
+      {
+        gateways,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          getHits.push(url);
+          if (url.startsWith("https://gateway.iqlabs.dev/")) {
+            return new Response("Unsupported Media Type", { status: 415 });
+          }
+          return new Response(payload, {
+            status: 200,
+            headers: { "repr-digest": `sha-256=:${b64}:` },
+          });
+        },
+      },
+    );
+    expect(getRes.ok).toBe(true);
+    expect(getRes.failedOver).toBe(true);
+    expect(getRes.gateway).toBe("https://gateway.solanainternet.com");
+    expect(getRes.gatewayDigest).toBe(expected);
+    expect(getRes.computedSha256).toBe(expected);
+    expect(getHits).toHaveLength(2);
+
+    // 2. Primary returns 415 on HEAD -> fallback serves verified HEAD headers.
+    const hugeBytes = 400 * 1024 * 1024;
+    const headRes = await verifyOnChainFile(
+      { sourceSig: sampleSig, chain: "solana", bytes: hugeBytes, sha256: expected },
+      {
+        gateways,
+        fetchImpl: async (input, init) => {
+          expect(init?.method).toBe("HEAD");
+          if (String(input).startsWith("https://gateway.iqlabs.dev/")) {
+            return new Response(null, { status: 415 });
+          }
+          return new Response(null, {
+            status: 200,
+            headers: {
+              "content-length": String(hugeBytes),
+              "repr-digest": `sha-256=:${b64}:`,
+            },
+          });
+        },
+      },
+    );
+    expect(headRes.mode).toBe("head");
+    expect(headRes.ok).toBe(true);
+    expect(headRes.failedOver).toBe(true);
+    expect(headRes.gateway).toBe("https://gateway.solanainternet.com");
+    expect(headRes.gatewayDigest).toBe(expected);
+
+    // 3. Primary returns 503 -> fallback serves verified payload.
+    const res503 = await verifyOnChainFile(
+      { sourceSig: sampleSig, chain: "solana", bytes: payload.byteLength, sha256: expected },
+      {
+        gateways,
+        fetchImpl: async (input) => {
+          if (String(input).startsWith("https://gateway.iqlabs.dev/")) {
+            return new Response("Service Unavailable", { status: 503 });
+          }
+          return new Response(payload, {
+            status: 200,
+            headers: { "x-iq-digest": `sha256=${expected}` },
+          });
+        },
+      },
+    );
+    expect(res503.ok).toBe(true);
+    expect(res503.failedOver).toBe(true);
+    expect(res503.gateway).toBe("https://gateway.solanainternet.com");
+  });
+
+  it("fails over /media downloads on 415 and verifies SHA-256 on the fallback payload", async () => {
+    const payload = new TextEncoder().encode("iq-gguf-blob-payload");
+    const expected = await sha256Hex(payload);
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevCreateObjectURL = URL.createObjectURL;
+    const prevRevokeObjectURL = URL.revokeObjectURL;
+
+    let clickedDownload = "";
+    const fakeAnchor = {
+      href: "",
+      download: "",
+      click() {
+        clickedDownload = this.download;
+      },
+      remove() {},
+    };
+    Object.defineProperty(globalThis, "document", {
+      configurable: true,
+      value: {
+        createElement: () => fakeAnchor,
+        body: { append: () => {} },
+      },
+    });
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { setTimeout: () => 0, open: () => null },
+    });
+    URL.createObjectURL = () => "blob:iq-face-test";
+    URL.revokeObjectURL = () => {};
+
+    try {
+      const outcome = await downloadOnChainFile(
+        {
+          filename: "mini.gguf",
+          sourceSig: sampleSig,
+          chain: "solana",
+          bytes: payload.byteLength,
+          sha256: expected,
+        },
+        {
+          gateways: ["https://gateway.iqlabs.dev", "https://gateway.solanainternet.com"],
+          fetchImpl: async (input) => {
+            if (String(input).startsWith("https://gateway.iqlabs.dev/")) {
+              return new Response("Unsupported Media Type", { status: 415 });
+            }
+            return new Response(payload, {
+              status: 200,
+              headers: { "x-iq-digest": `sha256=${expected}` },
+            });
+          },
+        },
+      );
+      expect(outcome.kind).toBe("saved");
+      if (outcome.kind === "saved") {
+        expect(outcome.verified).toBe(true);
+        expect(outcome.sha256).toBe(expected);
+        expect(outcome.gateway).toBe("https://gateway.solanainternet.com");
+      }
+      expect(clickedDownload).toBe("mini.gguf");
+    } finally {
+      Object.defineProperty(globalThis, "document", { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, "window", { configurable: true, value: prevWin });
+      URL.createObjectURL = prevCreateObjectURL;
+      URL.revokeObjectURL = prevRevokeObjectURL;
+    }
+  });
+
+  it("fails over /torrent on 404 and degrades gracefully when unavailable on all gateways", async () => {
+    const file = {
+      chain: "solana" as const,
+      manifestSig: sampleManifest,
+      infoHash: sampleInfoHash,
+    };
+    const gateways = ["https://gateway.iqlabs.dev", "https://gateway.solanainternet.com"];
+
+    const resolved = await resolveTorrentUrl(file, {
+      gateways,
+      fetchImpl: async (input) => {
+        if (String(input).startsWith("https://gateway.iqlabs.dev/")) {
+          return new Response(null, { status: 404 });
+        }
+        return new Response(null, { status: 200 });
+      },
+    });
+    expect(resolved).toEqual({
+      available: true,
+      url: `https://gateway.solanainternet.com/torrent/${sampleManifest}.torrent`,
+      gateway: "https://gateway.solanainternet.com",
+      failedOver: true,
+    });
+
+    const unavailable = await resolveTorrentUrl(file, {
+      gateways,
+      fetchImpl: async () => new Response(null, { status: 404 }),
+    });
+    expect(unavailable).toEqual({
+      available: false,
+      url: null,
+      gateway: null,
+      failedOver: false,
+    });
+  });
+
+  it("fails over /table/.../rows on 5xx and network errors across Solana and BSC independently", async () => {
+    const solManifest = {
+      version: 7,
+      name: "Failover-Model-Q4_K_M.gguf",
+      bytes: 10_000_000,
+      mime: "application/octet-stream",
+      sha256: "e".repeat(64),
+      sourceSig: sampleSig,
+      category: "models",
+    };
+
+    const result = await fetchLiveOnChainCatalog({
+      gateways: ["https://gateway.iqlabs.dev", "https://gateway.solanainternet.com"],
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.startsWith("https://gateway.iqlabs.dev/") && url.includes(SOLANA_BOARD_PDA)) {
+          return new Response("Bad Gateway", { status: 502 });
+        }
+        if (url.startsWith("https://gateway.iqlabs.dev/") && url.includes("network=bsc")) {
+          throw new TypeError("network failure");
+        }
+        if (url.includes(SOLANA_BOARD_PDA)) {
+          return Response.json({
+            rows: [
+              {
+                __txSignature: sampleManifest,
+                __blockTime: 1797600000,
+                body: Buffer.from(JSON.stringify(solManifest)).toString("base64"),
+              },
+            ],
+          });
+        }
+        return Response.json({
+          rows: [
+            {
+              __txHash: "0x" + "aa".repeat(32),
+              __blockTime: 1797600001,
+              name: "Bsc-Model-INT8.onnx",
+              bytes: 4_000_000,
+              mime: "application/octet-stream",
+              sha256: "f".repeat(64),
+              sourceTxHash: "0x" + "bb".repeat(32),
+              category: "models",
+            },
+          ],
+        });
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.failedOver).toBe(true);
+    expect(result.gatewayUsed).toBe("https://gateway.solanainternet.com");
+    expect(result.solanaRows).toHaveLength(1);
+    expect(result.bscRows).toHaveLength(1);
   });
 });
 

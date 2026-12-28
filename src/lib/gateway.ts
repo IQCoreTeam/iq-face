@@ -1,13 +1,137 @@
-import type { RawBoardArchiveRow } from "../types.ts";
+import type { ModelFileEntry, RawBoardArchiveRow } from "../types.ts";
 import {
   buildGatewayTableUrl,
   DEFAULT_GATEWAY,
-  FALLBACK_GATEWAY,
+  fileTorrentUrl,
+  GATEWAY_POOL,
+  gatewayHost,
   isValidEvmTxHash,
   isValidInfoHash,
   isValidSha256,
   isValidSolanaSig,
+  normalizeBaseUrl,
 } from "./links.ts";
+
+const FAILOVER_STATUSES = new Set([404, 415, 429, 451]);
+
+export function shouldFailoverStatus(status: number): boolean {
+  return status >= 500 || FAILOVER_STATUSES.has(status);
+}
+
+export function buildGatewayOrder(primary?: string, pool: readonly string[] = GATEWAY_POOL): string[] {
+  const ordered: string[] = [];
+  const push = (raw?: string) => {
+    if (!raw) return;
+    const norm = normalizeBaseUrl(raw);
+    if (norm && !ordered.includes(norm)) ordered.push(norm);
+  };
+  push(primary);
+  for (const gw of pool) push(gw);
+  return ordered;
+}
+
+/**
+ * Shared Wayfinder-style multi-gateway fetch primitive.
+ * Automatically fails over on 415, 404, 429, 451, 5xx, and network/timeout errors.
+ */
+export async function fetchAcrossGateways(
+  buildUrl: (gateway: string) => string,
+  options: {
+    readonly gateway?: string;
+    readonly gateways?: readonly string[];
+    readonly init?: RequestInit;
+    readonly timeoutMs?: number;
+    readonly fetchImpl?: typeof fetch;
+    readonly signal?: AbortSignal;
+  } = {},
+): Promise<{
+  readonly response: Response;
+  readonly gateway: string;
+  readonly url: string;
+  readonly failedOver: boolean;
+}> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const candidates = buildGatewayOrder(options.gateway, options.gateways ?? GATEWAY_POOL);
+  let lastError: Error | null = null;
+
+  for (let i = 0; i < candidates.length; i++) {
+    if (options.signal?.aborted) throw options.signal.reason;
+    const gateway = candidates[i]!;
+    const url = buildUrl(gateway);
+    const signal =
+      options.timeoutMs !== undefined
+        ? options.signal
+          ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs)])
+          : AbortSignal.timeout(options.timeoutMs)
+        : options.signal;
+
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        credentials: "omit",
+        ...options.init,
+        signal,
+      });
+    } catch (err) {
+      if (options.signal?.aborted) throw options.signal.reason;
+      lastError = err instanceof Error ? err : new Error(String(err));
+      continue;
+    }
+
+    if (response.ok) {
+      return { response, gateway, url, failedOver: i > 0 };
+    }
+    await response.body?.cancel().catch(() => {});
+    lastError = new Error(`Gateway ${gatewayHost(gateway)} returned HTTP ${response.status}`);
+    if (!shouldFailoverStatus(response.status)) {
+      throw lastError;
+    }
+  }
+
+  throw lastError ?? new Error("All IQ gateways failed.");
+}
+
+export interface TorrentResolution {
+  readonly available: boolean;
+  readonly url: string | null;
+  readonly gateway: string | null;
+  readonly failedOver: boolean;
+}
+
+/**
+ * Probes `/torrent/<manifest>.torrent` across the gateway pool via HEAD so UI
+ * links automatically fail over on 404/415/5xx and degrade gracefully when
+ * no gateway currently exposes the `.torrent` endpoint.
+ */
+export async function resolveTorrentUrl(
+  file: Pick<ModelFileEntry, "chain" | "manifestSig" | "infoHash">,
+  options: {
+    readonly gateway?: string;
+    readonly gateways?: readonly string[];
+    readonly fetchImpl?: typeof fetch;
+    readonly signal?: AbortSignal;
+    readonly timeoutMs?: number;
+  } = {},
+): Promise<TorrentResolution> {
+  if (!fileTorrentUrl(file)) {
+    return { available: false, url: null, gateway: null, failedOver: false };
+  }
+  try {
+    const hit = await fetchAcrossGateways((gw) => fileTorrentUrl(file, gw)!, {
+      gateway: options.gateway,
+      gateways: options.gateways,
+      init: { method: "HEAD" },
+      timeoutMs: options.timeoutMs ?? 4_000,
+      fetchImpl: options.fetchImpl,
+      signal: options.signal,
+    });
+    await hit.response.body?.cancel().catch(() => {});
+    return { available: true, url: hit.url, gateway: hit.gateway, failedOver: hit.failedOver };
+  } catch (err) {
+    if (options.signal?.aborted) throw options.signal.reason;
+    return { available: false, url: null, gateway: null, failedOver: false };
+  }
+}
 
 function decodeBase64Utf8(encoded: string): string {
   if (typeof Buffer !== "undefined") {
@@ -156,56 +280,67 @@ export function parseBscGatewayRows(payload: unknown): RawBoardArchiveRow[] {
   return parsed;
 }
 
-async function fetchJsonWithTimeout(
-  url: string,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<unknown | null> {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const response = await fetch(url, {
-    credentials: "omit",
-    signal: combined,
-  });
-  if (!response.ok) return null;
-  return response.json();
-}
-
 export async function fetchLiveOnChainCatalog(options?: {
-  gateways?: readonly string[];
-  signal?: AbortSignal;
+  readonly gateways?: readonly string[];
+  readonly signal?: AbortSignal;
+  readonly fetchImpl?: typeof fetch;
 }): Promise<{
   readonly ok: boolean;
   readonly gatewayUsed: string;
+  readonly failedOver: boolean;
   readonly solanaRows: readonly RawBoardArchiveRow[];
   readonly bscRows: readonly RawBoardArchiveRow[];
 }> {
-  const gateways = options?.gateways ?? [DEFAULT_GATEWAY, FALLBACK_GATEWAY];
+  const gateways = options?.gateways ?? GATEWAY_POOL;
 
-  for (const gateway of gateways) {
-    try {
-      const [solPayload, bscPayload] = await Promise.all([
-        fetchJsonWithTimeout(buildGatewayTableUrl("solana", gateway), 5_500, options?.signal),
-        fetchJsonWithTimeout(buildGatewayTableUrl("bsc", gateway), 5_500, options?.signal).catch(() => null),
-      ]);
-      if (solPayload) {
-        const solanaRows = parseSolanaGatewayRows(solPayload);
-        const bscRows = bscPayload ? parseBscGatewayRows(bscPayload) : [];
-        return {
-          ok: true,
-          gatewayUsed: gateway,
-          solanaRows,
-          bscRows,
-        };
-      }
-    } catch {
-      if (options?.signal?.aborted) throw options.signal.reason;
-    }
+  const [solOutcome, bscOutcome] = await Promise.all([
+    fetchAcrossGateways((gw) => buildGatewayTableUrl("solana", gw), {
+      gateways,
+      timeoutMs: 5_500,
+      signal: options?.signal,
+      fetchImpl: options?.fetchImpl,
+    })
+      .then(async (hit) => ({
+        gateway: hit.gateway,
+        failedOver: hit.failedOver,
+        rows: parseSolanaGatewayRows(await hit.response.json()),
+      }))
+      .catch((err) => {
+        if (options?.signal?.aborted) throw err;
+        return null;
+      }),
+    fetchAcrossGateways((gw) => buildGatewayTableUrl("bsc", gw), {
+      gateways,
+      timeoutMs: 5_500,
+      signal: options?.signal,
+      fetchImpl: options?.fetchImpl,
+    })
+      .then(async (hit) => ({
+        gateway: hit.gateway,
+        failedOver: hit.failedOver,
+        rows: parseBscGatewayRows(await hit.response.json()),
+      }))
+      .catch((err) => {
+        if (options?.signal?.aborted) throw err;
+        return null;
+      }),
+  ]);
+
+  const primary = solOutcome ?? bscOutcome;
+  if (primary) {
+    return {
+      ok: true,
+      gatewayUsed: primary.gateway,
+      failedOver: primary.failedOver,
+      solanaRows: solOutcome?.rows ?? [],
+      bscRows: bscOutcome?.rows ?? [],
+    };
   }
 
   return {
     ok: false,
     gatewayUsed: gateways[0] ?? DEFAULT_GATEWAY,
+    failedOver: false,
     solanaRows: [],
     bscRows: [],
   };

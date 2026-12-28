@@ -1,5 +1,12 @@
 import type { ModelFileEntry } from "../types.ts";
-import { buildGatewayMediaUrl, DEFAULT_GATEWAY, isValidSha256 } from "./links.ts";
+import { buildGatewayOrder, shouldFailoverStatus } from "./gateway.ts";
+import {
+  buildGatewayMediaUrl,
+  DEFAULT_GATEWAY,
+  GATEWAY_POOL,
+  gatewayHost,
+  isValidSha256,
+} from "./links.ts";
 
 /** Files up to this size are fully downloaded and hashed in the browser. */
 export const FULL_VERIFY_MAX_BYTES = 160 * 1024 * 1024;
@@ -18,6 +25,8 @@ export interface VerifyResult {
   /** Digest the gateway attests in its X-IQ-Digest / Repr-Digest header. */
   readonly gatewayDigest: string | null;
   readonly receivedBytes: number | null;
+  readonly gateway: string;
+  readonly failedOver: boolean;
   readonly url: string;
   readonly elapsedMs: number;
   readonly detail: string;
@@ -25,6 +34,7 @@ export interface VerifyResult {
 
 export interface VerifyOptions {
   readonly gateway?: string;
+  readonly gateways?: readonly string[];
   readonly fetchImpl?: typeof fetch;
   readonly signal?: AbortSignal;
   readonly maxFullBytes?: number;
@@ -61,25 +71,32 @@ export function base64ToHex(b64: string): string | null {
 }
 
 /**
- * Read the gateway's attested SHA-256 from response headers. Prefers
- * `X-IQ-Digest: sha256=<hex>`, falls back to `Repr-Digest: sha-256=:<b64>:`.
+ * Read and cross-check the gateway's attested SHA-256 across `X-IQ-Digest`,
+ * RFC 9530 `Repr-Digest`, and `Content-Digest`. Returns `null` if none are
+ * present or if two present headers disagree.
  */
 export function parseGatewayDigest(headers: Pick<Headers, "get">): string | null {
-  const iq = headers.get("x-iq-digest");
+  const found = new Set<string>();
+
+  const iq = headers.get("x-iq-digest")?.trim();
   if (iq) {
-    const match = /sha-?256=([a-f0-9]{64})/i.exec(iq);
-    if (match) return match[1]!.toLowerCase();
+    const match = /^sha-?256\s*=\s*([a-f0-9]{64})$/i.exec(iq);
+    if (!match) return null;
+    found.add(match[1]!.toLowerCase());
   }
   for (const name of ["repr-digest", "content-digest"]) {
-    const value = headers.get(name);
+    const value = headers.get(name)?.trim();
     if (!value) continue;
-    const match = /sha-256=:([A-Za-z0-9+/=]+):/i.exec(value);
-    if (match) {
-      const hex = base64ToHex(match[1]!);
-      if (hex) return hex;
+    if (/sha-256\s*=/i.test(value)) {
+      const match = /sha-256\s*=\s*:([A-Za-z0-9+/=]+):/i.exec(value);
+      const hex = match ? base64ToHex(match[1]!) : null;
+      if (!hex) return null;
+      found.add(hex);
     }
   }
-  return null;
+
+  if (found.size !== 1) return null;
+  return found.values().next().value ?? null;
 }
 
 export function chooseVerifyMode(bytes: number, maxFullBytes = FULL_VERIFY_MAX_BYTES): VerifyMode {
@@ -114,7 +131,6 @@ async function readBodyWithProgress(
     onProgress?.(loaded, total);
   }
   if (!overflow) return prealloc ? prealloc.subarray(0, loaded) : new Uint8Array(0);
-  // More bytes than expected arrived: assemble exactly what was received.
   const merged = new Uint8Array(loaded);
   let offset = 0;
   for (const chunk of overflow) {
@@ -125,14 +141,9 @@ async function readBodyWithProgress(
 }
 
 /**
- * Verify one on-chain file against its manifest SHA-256 and byte length.
- *
- * - `full`: downloads the payload from `/media/<sig>` and hashes it locally
- *   with `crypto.subtle.digest("SHA-256")`.
- * - `head`: for large shards, issues a HEAD request and checks Content-Length
- *   plus the digest the gateway attests in `X-IQ-Digest`. This proves the
- *   gateway serves the expected object, not a client-side hash, and the result
- *   says so.
+ * Verify one on-chain file against its manifest SHA-256 and byte length with
+ * automatic multi-gateway failover on 415, 404, 429, 451, 5xx, network errors,
+ * or digest/hash mismatches.
  */
 export async function verifyOnChainFile(
   file: Pick<ModelFileEntry, "sourceSig" | "chain" | "bytes" | "sha256">,
@@ -141,66 +152,117 @@ export async function verifyOnChainFile(
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? (() => performance.now());
   const started = now();
-  const url = buildGatewayMediaUrl(file.sourceSig, file.chain, options.gateway ?? DEFAULT_GATEWAY);
+  const candidates = buildGatewayOrder(options.gateway, options.gateways ?? GATEWAY_POOL);
+  const primaryGateway = candidates[0] ?? DEFAULT_GATEWAY;
   const expectedSha256 = file.sha256.toLowerCase();
   const mode = chooseVerifyMode(file.bytes, options.maxFullBytes);
-  const base = { mode, expectedSha256, expectedBytes: file.bytes, url };
 
   if (!isValidSha256(expectedSha256)) {
     return {
-      ...base,
+      mode,
       ok: false,
+      expectedSha256,
+      expectedBytes: file.bytes,
       computedSha256: null,
       gatewayDigest: null,
       receivedBytes: null,
+      gateway: primaryGateway,
+      failedOver: false,
+      url: buildGatewayMediaUrl(file.sourceSig, file.chain, primaryGateway),
       elapsedMs: now() - started,
       detail: "The manifest has no SHA-256 to compare against.",
     };
   }
 
-  if (mode === "head") {
-    const response = await fetchImpl(url, { method: "HEAD", credentials: "omit", signal: options.signal });
-    if (!response.ok) throw new Error(`Gateway HEAD returned HTTP ${response.status}`);
-    const lengthHeader = response.headers.get("content-length");
-    const receivedBytes = lengthHeader && /^\d+$/.test(lengthHeader) ? Number(lengthHeader) : null;
-    const gatewayDigest = parseGatewayDigest(response.headers);
-    const sizeOk = receivedBytes === file.bytes;
-    const digestOk = gatewayDigest === expectedSha256;
-    const ok = sizeOk && digestOk;
-    let detail: string;
-    if (ok) detail = "Byte length and gateway-attested SHA-256 match the manifest. Download the file to hash it locally.";
-    else if (!gatewayDigest) detail = "The gateway did not expose a digest header, so only the byte length could be checked.";
-    else if (!sizeOk) detail = `Byte length mismatch: gateway reports ${receivedBytes ?? "no"} bytes.`;
-    else detail = "Gateway-attested SHA-256 does not match the manifest.";
-    return {
-      ...base,
-      ok,
-      computedSha256: null,
-      gatewayDigest,
-      receivedBytes,
-      elapsedMs: now() - started,
-      detail,
-    };
+  let lastResult: VerifyResult | null = null;
+  let lastError: Error | null = null;
+
+  for (let i = 0; i < candidates.length; i++) {
+    if (options.signal?.aborted) throw options.signal.reason;
+    const gateway = candidates[i]!;
+    const url = buildGatewayMediaUrl(file.sourceSig, file.chain, gateway);
+    const failedOver = i > 0;
+    const base = { mode, expectedSha256, expectedBytes: file.bytes, gateway, failedOver, url };
+
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        method: mode === "head" ? "HEAD" : "GET",
+        credentials: "omit",
+        signal: options.signal,
+      });
+    } catch (err) {
+      if (options.signal?.aborted) throw options.signal.reason;
+      lastError = err instanceof Error ? err : new Error(String(err));
+      continue;
+    }
+
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      lastError = new Error(
+        `Gateway ${gatewayHost(gateway)} ${mode === "head" ? "HEAD " : ""}returned HTTP ${response.status}`,
+      );
+      if (shouldFailoverStatus(response.status)) continue;
+      throw lastError;
+    }
+
+    try {
+      if (mode === "head") {
+        await response.body?.cancel().catch(() => {});
+        const lengthHeader = response.headers.get("content-length");
+        const receivedBytes = lengthHeader && /^\d+$/.test(lengthHeader) ? Number(lengthHeader) : null;
+        const gatewayDigest = parseGatewayDigest(response.headers);
+        const sizeOk = receivedBytes === file.bytes;
+        const digestOk = gatewayDigest === expectedSha256;
+        const ok = sizeOk && digestOk;
+        let detail: string;
+        if (ok) detail = "Byte length and gateway-attested SHA-256 match the manifest. Download the file to hash it locally.";
+        else if (!gatewayDigest) detail = "The gateway did not expose a valid digest header, so only the byte length could be checked.";
+        else if (!sizeOk) detail = `Byte length mismatch: gateway reports ${receivedBytes ?? "no"} bytes.`;
+        else detail = "Gateway-attested SHA-256 does not match the manifest.";
+        const result: VerifyResult = {
+          ...base,
+          ok,
+          computedSha256: null,
+          gatewayDigest,
+          receivedBytes,
+          elapsedMs: now() - started,
+          detail,
+        };
+        if (ok) return result;
+        lastResult = result;
+        continue;
+      }
+
+      const gatewayDigest = parseGatewayDigest(response.headers);
+      const body = await readBodyWithProgress(response, file.bytes, options.onProgress);
+      const computedSha256 = await sha256Hex(body);
+      const sizeOk = body.byteLength === file.bytes;
+      const digestConsistent = gatewayDigest === null || gatewayDigest === computedSha256;
+      const ok = sizeOk && computedSha256 === expectedSha256 && digestConsistent;
+      const result: VerifyResult = {
+        ...base,
+        ok,
+        computedSha256,
+        gatewayDigest,
+        receivedBytes: body.byteLength,
+        elapsedMs: now() - started,
+        detail: ok
+          ? "SHA-256 computed in this browser matches the on-chain manifest."
+          : !sizeOk
+            ? `Received ${body.byteLength} bytes, expected ${file.bytes}.`
+            : !digestConsistent
+              ? "Gateway digest header disagrees with bytes computed in this browser."
+              : "SHA-256 computed in this browser does not match the manifest.",
+      };
+      if (ok) return result;
+      lastResult = result;
+    } catch (err) {
+      if (options.signal?.aborted) throw options.signal.reason;
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
   }
 
-  const response = await fetchImpl(url, { credentials: "omit", signal: options.signal });
-  if (!response.ok) throw new Error(`Gateway returned HTTP ${response.status}`);
-  const gatewayDigest = parseGatewayDigest(response.headers);
-  const body = await readBodyWithProgress(response, file.bytes, options.onProgress);
-  const computedSha256 = await sha256Hex(body);
-  const sizeOk = body.byteLength === file.bytes;
-  const ok = sizeOk && computedSha256 === expectedSha256;
-  return {
-    ...base,
-    ok,
-    computedSha256,
-    gatewayDigest,
-    receivedBytes: body.byteLength,
-    elapsedMs: now() - started,
-    detail: ok
-      ? "SHA-256 computed in this browser matches the on-chain manifest."
-      : sizeOk
-        ? "SHA-256 computed in this browser does not match the manifest."
-        : `Received ${body.byteLength} bytes, expected ${file.bytes}.`,
-  };
+  if (lastResult) return lastResult;
+  throw lastError ?? new Error("All IQ gateways failed verification.");
 }

@@ -1,9 +1,11 @@
 import { useMemo, useState } from "react";
 import { datasetCategories, filterDatasets } from "../lib/datasets.ts";
 import { downloadOnChainFile } from "../lib/download.ts";
+import { resolveTorrentUrl } from "../lib/gateway.ts";
 import {
   buildExplorerTxUrl,
   buildGatewayViewUrl,
+  DEFAULT_GATEWAY,
   fileTorrentUrl,
   formatBytes,
   formatExactBytes,
@@ -32,6 +34,7 @@ interface DatasetsViewProps {
   readonly datasets: readonly OnChainDataset[];
   readonly selectedDataset: OnChainDataset | null;
   readonly selectedFileName: string | null;
+  readonly activeGateway?: string;
   readonly query: string;
   readonly chainFilter: ChainFilter;
   readonly onSelectDataset: (dataset: OnChainDataset) => void;
@@ -45,6 +48,7 @@ export function DatasetsView({
   datasets,
   selectedDataset,
   selectedFileName,
+  activeGateway = DEFAULT_GATEWAY,
   query,
   chainFilter,
   onSelectDataset,
@@ -74,7 +78,7 @@ export function DatasetsView({
 
   const handleQuickDownload = async (file: ModelFileEntry) => {
     try {
-      const outcome = await downloadOnChainFile(file);
+      const outcome = await downloadOnChainFile(file, { gateway: activeGateway });
       if (outcome.kind === "saved") {
         notify(
           outcome.verified ? `Saved ${file.filename} (SHA-256 verified)` : `Saved ${file.filename}, SHA-256 mismatch`,
@@ -86,6 +90,15 @@ export function DatasetsView({
     } catch (error) {
       notify(error instanceof Error ? error.message : "Download failed", "error");
     }
+  };
+
+  const handleCopyTorrent = async (copyKey: string, file: ModelFileEntry) => {
+    const resolved = await resolveTorrentUrl(file, { gateway: activeGateway });
+    if (!resolved.available || !resolved.url) {
+      notify(".torrent is unavailable on configured gateways; use direct /media/ download.", "info");
+      return;
+    }
+    await copy(copyKey, resolved.url, ".torrent link");
   };
 
   if (selectedDataset) {
@@ -269,7 +282,7 @@ export function DatasetsView({
                               </button>
                             ) : (
                               <a
-                                href={buildGatewayViewUrl(file.manifestSig ?? file.sourceSig, file.chain)}
+                                href={buildGatewayViewUrl(file.manifestSig ?? file.sourceSig, file.chain, activeGateway)}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="file-icon-action"
@@ -282,7 +295,7 @@ export function DatasetsView({
                               <button
                                 type="button"
                                 className="file-icon-action"
-                                onClick={() => void copy(`ds-tor-${file.id}`, torrentUrl, ".torrent link")}
+                                onClick={() => void handleCopyTorrent(`ds-tor-${file.id}`, file)}
                               >
                                 {copiedKey === `ds-tor-${file.id}` ? "Copied .torrent" : "Copy .torrent"}
                               </button>
@@ -301,6 +314,7 @@ export function DatasetsView({
         <FileInspector
           file={inspectedFile}
           repoId={selectedDataset.repoId}
+          activeGateway={activeGateway}
           onClose={() => onSelectFile(null)}
         />
       </div>
@@ -457,7 +471,7 @@ export function DatasetsView({
                     <button
                       type="button"
                       className="btn-secondary btn-sm"
-                      onClick={() => void copy(`card-tor-${ds.id}`, torrentUrl, ".torrent link")}
+                      onClick={() => void handleCopyTorrent(`card-tor-${ds.id}`, firstFile)}
                     >
                       {copiedKey === `card-tor-${ds.id}` ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
                       <span>{copiedKey === `card-tor-${ds.id}` ? "Copied" : "Copy .torrent"}</span>
