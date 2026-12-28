@@ -2,14 +2,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { TASK_METADATA } from "../data/verified-catalog.ts";
 import { estimateSolanaIqCost } from "../lib/cost-estimator.ts";
 import { downloadOnChainFile } from "../lib/download.ts";
-import { resolveTorrentUrl } from "../lib/gateway.ts";
+import {
+  resolveMediaUrl,
+  resolveTorrentUrl,
+  type MediaResolution,
+  type TorrentResolution,
+} from "../lib/gateway.ts";
 import {
   BSC_DB_ROOT,
   BSC_IQ_CONTRACT,
   BSC_TABLE_NAME,
   buildBscAddressUrl,
   buildExplorerTxUrl,
-  buildGatewayMediaUrl,
   buildGatewayTableUrl,
   buildGatewayViewUrl,
   buildSolscanAccountUrl,
@@ -58,6 +62,22 @@ interface ModelRepoViewProps {
   readonly onOpenUploadForRepo: (repo: ModelRepo) => void;
 }
 
+const UNAVAILABLE_MEDIA: MediaResolution = {
+  available: false,
+  url: null,
+  gateway: null,
+  failedOver: false,
+  contentLength: null,
+  gatewayDigest: null,
+};
+
+const UNAVAILABLE_TORRENT: TorrentResolution = {
+  available: false,
+  url: null,
+  gateway: null,
+  failedOver: false,
+};
+
 const REPO_TABS: readonly { id: RepoTab; label: string }[] = [
   { id: "card", label: "Model card" },
   { id: "files", label: "Files and versions" },
@@ -80,8 +100,17 @@ export function ModelRepoView({
   const [snippetTab, setSnippetTab] = useState<"js" | "curl" | "torrent">("curl");
   const [popoverTab, setPopoverTab] = useState<"curl" | "js" | "torrent">("curl");
   const [useModelOpen, setUseModelOpen] = useState(false);
-  const [downloadingId, setDownloadingId] = useState<string | null>(null);
-  const [torrentGateway, setTorrentGateway] = useState<string | null | "checking">("checking");
+  const [downloadingIds, setDownloadingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [failedDownloadIds, setFailedDownloadIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [primaryMediaState, setPrimaryMediaState] = useState<"checking" | MediaResolution>("checking");
+  const [primaryTorrentState, setPrimaryTorrentState] = useState<"checking" | TorrentResolution>("checking");
+  const [primaryTorrentMediaState, setPrimaryTorrentMediaState] = useState<"checking" | MediaResolution>("checking");
+  const [proofMediaMap, setProofMediaMap] = useState<Record<string, "checking" | MediaResolution>>({});
+  const [proofTorrentMap, setProofTorrentMap] = useState<Record<string, "checking" | TorrentResolution>>({});
+  const torrentCacheRef = useRef(new Map<string, TorrentResolution>());
+  const downloadControllersRef = useRef(new Map<string, AbortController>());
+  const snippetAbortRef = useRef<AbortController | null>(null);
+  const torrentCopyAbortRef = useRef<AbortController | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const popoverRef = useRef<HTMLDivElement>(null);
   const { notify } = useToast();
@@ -90,7 +119,24 @@ export function ModelRepoView({
   useEffect(() => {
     setFileFilter("");
     setUseModelOpen(false);
+    setDownloadingIds(new Set());
+    setFailedDownloadIds(new Set());
+    return () => {
+      for (const controller of downloadControllersRef.current.values()) {
+        controller.abort();
+      }
+      downloadControllersRef.current.clear();
+    };
   }, [repo.id]);
+
+  useEffect(() => {
+    return () => {
+      snippetAbortRef.current?.abort();
+      snippetAbortRef.current = null;
+      torrentCopyAbortRef.current?.abort();
+      torrentCopyAbortRef.current = null;
+    };
+  }, [repo.id, activeGateway]);
 
   useEffect(() => {
     if (!useModelOpen) return;
@@ -117,40 +163,135 @@ export function ModelRepoView({
 
   const taskMeta = TASK_METADATA[repo.task];
   const primaryFile: ModelFileEntry = repo.files[0]!;
-  const primaryMediaUrl = buildGatewayMediaUrl(primaryFile.sourceSig, repo.chain, activeGateway);
   const primaryTorrentFile = useMemo(
     () => repo.files.find((f) => fileTorrentUrl(f) !== null) ?? null,
     [repo.files],
   );
 
   useEffect(() => {
-    if (!primaryTorrentFile) {
-      setTorrentGateway(null);
+    if (primaryFile.noMediaPayload) {
+      setPrimaryMediaState(UNAVAILABLE_MEDIA);
       return;
     }
     const controller = new AbortController();
-    setTorrentGateway("checking");
+    setPrimaryMediaState("checking");
+    void resolveMediaUrl(primaryFile, { gateway: activeGateway, signal: controller.signal })
+      .then((res) => {
+        if (!controller.signal.aborted) setPrimaryMediaState(res);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setPrimaryMediaState(UNAVAILABLE_MEDIA);
+        }
+      });
+    return () => controller.abort();
+  }, [primaryFile, activeGateway]);
+
+  useEffect(() => {
+    if (!primaryTorrentFile) {
+      setPrimaryTorrentState(UNAVAILABLE_TORRENT);
+      return;
+    }
+    const controller = new AbortController();
+    setPrimaryTorrentState("checking");
     void resolveTorrentUrl(primaryTorrentFile, { gateway: activeGateway, signal: controller.signal })
       .then((res) => {
         if (!controller.signal.aborted) {
-          setTorrentGateway(res.available ? res.gateway : null);
+          setPrimaryTorrentState(res);
+          if (res.available && primaryTorrentFile.manifestSig) {
+            torrentCacheRef.current.set(`${activeGateway}::${primaryTorrentFile.manifestSig}`, res);
+          }
         }
       })
       .catch(() => {
-        if (!controller.signal.aborted) setTorrentGateway(null);
+        if (!controller.signal.aborted) {
+          setPrimaryTorrentState(UNAVAILABLE_TORRENT);
+        }
       });
     return () => controller.abort();
   }, [primaryTorrentFile, activeGateway]);
 
-  const liveTorrentGateway =
-    torrentGateway && torrentGateway !== "checking" ? torrentGateway : null;
-  const primaryTorrentUrl =
-    primaryTorrentFile && liveTorrentGateway
-      ? fileTorrentUrl(primaryTorrentFile, liveTorrentGateway)
+  useEffect(() => {
+    if (!primaryTorrentFile || primaryTorrentFile.id === primaryFile.id || primaryTorrentFile.noMediaPayload) {
+      setPrimaryTorrentMediaState(UNAVAILABLE_MEDIA);
+      return;
+    }
+    const controller = new AbortController();
+    setPrimaryTorrentMediaState("checking");
+    void resolveMediaUrl(primaryTorrentFile, { gateway: activeGateway, signal: controller.signal })
+      .then((res) => {
+        if (!controller.signal.aborted) setPrimaryTorrentMediaState(res);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setPrimaryTorrentMediaState(UNAVAILABLE_MEDIA);
+        }
+      });
+    return () => controller.abort();
+  }, [primaryTorrentFile, primaryFile.id, activeGateway]);
+
+  useEffect(() => {
+    if (activeTab !== "proof") return;
+    const controller = new AbortController();
+    const initialMedia: Record<string, "checking" | MediaResolution> = {};
+    const initialTorrent: Record<string, "checking" | TorrentResolution> = {};
+    for (const file of repo.files) {
+      initialMedia[file.id] = file.noMediaPayload ? UNAVAILABLE_MEDIA : "checking";
+      initialTorrent[file.id] = fileTorrentUrl(file) ? "checking" : UNAVAILABLE_TORRENT;
+    }
+    setProofMediaMap(initialMedia);
+    setProofTorrentMap(initialTorrent);
+
+    void Promise.all(
+      repo.files.map(async (file) => {
+        if (!file.noMediaPayload) {
+          const media = await resolveMediaUrl(file, {
+            gateway: activeGateway,
+            signal: controller.signal,
+          }).catch(() => UNAVAILABLE_MEDIA);
+          if (!controller.signal.aborted) {
+            setProofMediaMap((prev) => ({ ...prev, [file.id]: media }));
+          }
+        }
+        if (fileTorrentUrl(file)) {
+          const tor = await resolveTorrentUrl(file, {
+            gateway: activeGateway,
+            signal: controller.signal,
+          }).catch(() => UNAVAILABLE_TORRENT);
+          if (!controller.signal.aborted) {
+            setProofTorrentMap((prev) => ({ ...prev, [file.id]: tor }));
+            if (tor.available && file.manifestSig) {
+              torrentCacheRef.current.set(`${activeGateway}::${file.manifestSig}`, tor);
+            }
+          }
+        }
+      }),
+    );
+
+    return () => controller.abort();
+  }, [activeTab, repo.files, activeGateway]);
+
+  const resolvedPrimaryMedia =
+    primaryMediaState !== "checking" && primaryMediaState.available ? primaryMediaState : null;
+  const resolvedPrimaryTorrent =
+    primaryTorrentState !== "checking" && primaryTorrentState.available ? primaryTorrentState : null;
+  const effectiveTorrentMediaState =
+    primaryTorrentFile && primaryTorrentFile.id === primaryFile.id
+      ? primaryMediaState
+      : primaryTorrentMediaState;
+  const resolvedTorrentMedia =
+    effectiveTorrentMediaState !== "checking" && effectiveTorrentMediaState.available
+      ? effectiveTorrentMediaState
       : null;
+  const primaryMediaUrl = resolvedPrimaryMedia?.url ?? null;
+  const primaryTorrentUrl = resolvedPrimaryTorrent?.url ?? null;
   const primaryMagnetUri =
-    primaryTorrentFile && liveTorrentGateway
-      ? buildWebSeedMagnetUri(primaryTorrentFile, liveTorrentGateway)
+    primaryTorrentFile && resolvedTorrentMedia?.gateway
+      ? buildWebSeedMagnetUri(
+          primaryTorrentFile,
+          resolvedTorrentMedia.gateway,
+          resolvedPrimaryTorrent?.gateway ?? null,
+        )
       : null;
   const fallbackGateways = useMemo(
     () => GATEWAY_POOL.filter((gw) => gw !== activeGateway),
@@ -175,12 +316,22 @@ export function ModelRepoView({
     );
   });
 
-  const jsSnippet = `// Fetch and verify ${primaryFile.filename} directly from the IQ Gateway
-const WEIGHTS_URL = "${primaryMediaUrl}";
+  const buildSnippets = (
+    mediaUrl: string | null,
+    torrentUrl: string | null,
+    magnetUri: string | null,
+  ) => {
+    const resolvedUrl =
+      mediaUrl ??
+      (primaryMediaState === "checking"
+        ? "<resolving-verified-gateway-url>"
+        : "<no-serving-gateway-available>");
+    const js = `// Fetch and verify ${primaryFile.filename} directly from the IQ Gateway
+const WEIGHTS_URL = "${resolvedUrl}";
 const EXPECTED_SHA256 = "${primaryFile.sha256}";
 
 const res = await fetch(WEIGHTS_URL);
-if (!res.ok) throw new Error(\`Gateway HTTP \${res.status}\`);
+if (res.status !== 200) throw new Error(\`Gateway HTTP \${res.status}\`);
 const bytes = new Uint8Array(await res.arrayBuffer());
 
 const digestBuf = await crypto.subtle.digest("SHA-256", bytes);
@@ -190,28 +341,147 @@ const digestHex = [...new Uint8Array(digestBuf)]
 if (digestHex !== EXPECTED_SHA256) throw new Error("SHA-256 mismatch");
 console.log("Verified", "${primaryFile.filename}", bytes.byteLength, "bytes");`;
 
-  const curlSnippet = `# Direct HTTP Range download from IQ Gateway
-curl -L -o "${primaryFile.filename}" \\
-  "${primaryMediaUrl}"
+    const curl = `# Direct HTTP Range download from IQ Gateway
+curl -fL -o "${primaryFile.filename}" \\
+  "${resolvedUrl}"
 
 # Verify SHA-256
 echo "${primaryFile.sha256}  ${primaryFile.filename}" | shasum -a 256 -c`;
 
-  const torrentSnippet =
-    primaryTorrentFile && primaryTorrentUrl && primaryMagnetUri
-      ? `# Download BitTorrent v1 .torrent with IQ Gateway HTTP WebSeed
-curl -L -o "${primaryTorrentFile.filename}.torrent" \\
-  "${primaryTorrentUrl}"
+    const torrent =
+      primaryTorrentFile && torrentUrl && magnetUri
+        ? `# Download BitTorrent v1 .torrent with IQ Gateway HTTP WebSeed
+curl -fL -o "${primaryTorrentFile.filename}.torrent" \\
+  "${torrentUrl}"
 
 # Or pull directly in aria2c / qBittorrent / Transmission
-aria2c "${primaryMagnetUri}"`
-      : `# Multi-connection HTTP Range download from IQ Gateway
-aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
+aria2c "${magnetUri}"`
+        : `# Multi-connection HTTP Range download from IQ Gateway
+aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${resolvedUrl}"`;
 
-  const activeSnippet =
-    snippetTab === "js" ? jsSnippet : snippetTab === "curl" ? curlSnippet : torrentSnippet;
-  const activePopoverSnippet =
-    popoverTab === "js" ? jsSnippet : popoverTab === "curl" ? curlSnippet : torrentSnippet;
+    return { js, curl, torrent };
+  };
+
+  const snippets = buildSnippets(primaryMediaUrl, primaryTorrentUrl, primaryMagnetUri);
+  const activeSnippet = snippets[snippetTab];
+  const activePopoverSnippet = snippets[popoverTab];
+
+  const handleCopySnippet = async (copyKey: string, tab: "js" | "curl" | "torrent") => {
+    snippetAbortRef.current?.abort();
+    const controller = new AbortController();
+    snippetAbortRef.current = controller;
+    const targetPrimary = primaryFile;
+    const targetTorrent = primaryTorrentFile;
+    const targetGateway = activeGateway;
+
+    const ensurePrimaryMedia = async (): Promise<MediaResolution> => {
+      if (resolvedPrimaryMedia) return resolvedPrimaryMedia;
+      if (targetPrimary.noMediaPayload) return UNAVAILABLE_MEDIA;
+      const res = await resolveMediaUrl(targetPrimary, {
+        gateway: targetGateway,
+        signal: controller.signal,
+      });
+      if (!controller.signal.aborted) setPrimaryMediaState(res);
+      return res;
+    };
+
+    try {
+      let mediaRes: MediaResolution | null = resolvedPrimaryMedia;
+
+      if (tab === "torrent" && targetTorrent) {
+        const torRes =
+          resolvedPrimaryTorrent ??
+          (await resolveTorrentUrl(targetTorrent, {
+            gateway: targetGateway,
+            signal: controller.signal,
+          }));
+        if (controller.signal.aborted) return;
+        setPrimaryTorrentState(torRes);
+        if (torRes.available && targetTorrent.manifestSig) {
+          torrentCacheRef.current.set(`${targetGateway}::${targetTorrent.manifestSig}`, torRes);
+        }
+
+        let torMediaRes: MediaResolution;
+        if (targetTorrent.id === targetPrimary.id) {
+          torMediaRes = await ensurePrimaryMedia();
+          mediaRes = torMediaRes;
+        } else if (resolvedTorrentMedia) {
+          torMediaRes = resolvedTorrentMedia;
+        } else if (targetTorrent.noMediaPayload) {
+          torMediaRes = UNAVAILABLE_MEDIA;
+        } else {
+          torMediaRes = await resolveMediaUrl(targetTorrent, {
+            gateway: targetGateway,
+            signal: controller.signal,
+          });
+          if (!controller.signal.aborted) setPrimaryTorrentMediaState(torMediaRes);
+        }
+        if (controller.signal.aborted) return;
+
+        const torrentUrl = torRes.available ? torRes.url : null;
+        const magnetUri =
+          torMediaRes.available && torMediaRes.gateway
+            ? buildWebSeedMagnetUri(
+                targetTorrent,
+                torMediaRes.gateway,
+                torRes.available ? torRes.gateway : null,
+              )
+            : null;
+        if (torrentUrl && magnetUri) {
+          const fresh = buildSnippets(mediaRes?.url ?? primaryMediaUrl, torrentUrl, magnetUri).torrent;
+          await copy(copyKey, fresh, "torrent snippet");
+          return;
+        }
+      }
+
+      if (!mediaRes) {
+        mediaRes = await ensurePrimaryMedia();
+        if (controller.signal.aborted) return;
+      }
+      if (!mediaRes.available || !mediaRes.url) {
+        notify("No configured gateway can currently serve /media/ for this file. Retry shortly.", "error");
+        return;
+      }
+
+      const fresh = buildSnippets(mediaRes.url, null, null)[tab];
+      await copy(copyKey, fresh, `${tab} snippet`);
+    } catch {
+      if (controller.signal.aborted) return;
+      notify("No configured gateway can currently serve /media/ for this file. Retry shortly.", "error");
+    } finally {
+      if (snippetAbortRef.current === controller) snippetAbortRef.current = null;
+    }
+  };
+
+  const handleCopyFileTorrent = async (copyKey: string, file: ModelFileEntry) => {
+    const cacheKey = file.manifestSig ? `${activeGateway}::${file.manifestSig}` : null;
+    const cached = cacheKey ? torrentCacheRef.current.get(cacheKey) : undefined;
+    if (cached?.available && cached.url) {
+      await copy(copyKey, cached.url, ".torrent link");
+      return;
+    }
+    torrentCopyAbortRef.current?.abort();
+    const controller = new AbortController();
+    torrentCopyAbortRef.current = controller;
+    try {
+      const resolved = await resolveTorrentUrl(file, {
+        gateway: activeGateway,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      if (resolved.available && resolved.url) {
+        if (cacheKey) torrentCacheRef.current.set(cacheKey, resolved);
+        await copy(copyKey, resolved.url, ".torrent link");
+        return;
+      }
+      notify(`.torrent for ${file.filename} is unavailable on configured gateways; use direct /media/ download.`, "info");
+    } catch {
+      if (controller.signal.aborted) return;
+      notify(`.torrent for ${file.filename} is unavailable on configured gateways; use direct /media/ download.`, "info");
+    } finally {
+      if (torrentCopyAbortRef.current === controller) torrentCopyAbortRef.current = null;
+    }
+  };
 
   const shareUrl =
     typeof window !== "undefined"
@@ -222,26 +492,58 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
       : "";
 
   const handleDownloadFile = async (file: ModelFileEntry) => {
-    setDownloadingId(file.id);
+    if (file.noMediaPayload || downloadControllersRef.current.has(file.id)) return;
+    const controller = new AbortController();
+    downloadControllersRef.current.set(file.id, controller);
+    setDownloadingIds((prev) => {
+      const next = new Set(prev);
+      next.add(file.id);
+      return next;
+    });
+    setFailedDownloadIds((prev) => {
+      if (!prev.has(file.id)) return prev;
+      const next = new Set(prev);
+      next.delete(file.id);
+      return next;
+    });
     try {
-      const outcome = await downloadOnChainFile(file, { gateway: activeGateway });
+      const outcome = await downloadOnChainFile(file, {
+        gateway: activeGateway,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
       if (outcome.kind === "saved") {
-        notify(
-          outcome.verified ? `Saved ${file.filename} (SHA-256 verified)` : `Saved ${file.filename}, SHA-256 mismatch`,
-          outcome.verified ? "success" : "error",
-        );
+        notify(`Saved ${file.filename} (SHA-256 verified)`, "success");
       } else {
         notify(`Opened gateway stream for ${file.filename}`, "info");
       }
     } catch (error) {
+      if (controller.signal.aborted) return;
+      setFailedDownloadIds((prev) => {
+        const next = new Set(prev);
+        next.add(file.id);
+        return next;
+      });
       notify(error instanceof Error ? error.message : "Download failed", "error");
     } finally {
-      setDownloadingId(null);
+      if (downloadControllersRef.current.get(file.id) === controller) {
+        downloadControllersRef.current.delete(file.id);
+      }
+      if (!controller.signal.aborted) {
+        setDownloadingIds((prev) => {
+          if (!prev.has(file.id)) return prev;
+          const next = new Set(prev);
+          next.delete(file.id);
+          return next;
+        });
+      }
     }
   };
 
+  const canDownloadPrimary = repo.files.length === 1 && !primaryFile.noMediaPayload;
+
   const handlePrimaryDownload = () => {
-    if (repo.files.length === 1) {
+    if (canDownloadPrimary) {
       void handleDownloadFile(primaryFile);
     } else {
       onTabChange("files");
@@ -382,14 +684,16 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                 type="button"
                 className="repo-run-cta"
                 onClick={handlePrimaryDownload}
-                disabled={downloadingId === primaryFile.id}
+                disabled={canDownloadPrimary && downloadingIds.has(primaryFile.id)}
               >
                 <DownloadIcon size={14} />
                 <span>
-                  {downloadingId === primaryFile.id
+                  {canDownloadPrimary && downloadingIds.has(primaryFile.id)
                     ? "Downloading..."
-                    : repo.files.length === 1
-                      ? "Download weights"
+                    : canDownloadPrimary
+                      ? failedDownloadIds.has(primaryFile.id)
+                        ? "Retry download"
+                        : "Download weights"
                       : `Files (${repo.files.length})`}
                 </span>
               </button>
@@ -452,7 +756,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                       <button
                         type="button"
                         className="btn-secondary btn-sm"
-                        onClick={() => void copy(`popover-${popoverTab}`, activePopoverSnippet, `${popoverTab} snippet`)}
+                        onClick={() => void handleCopySnippet(`popover-${popoverTab}`, popoverTab)}
                       >
                         {copiedKey === `popover-${popoverTab}` ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
                         <span>{copiedKey === `popover-${popoverTab}` ? "Copied" : "Copy snippet"}</span>
@@ -610,7 +914,7 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                     <button
                       type="button"
                       className="code-copy-btn"
-                      onClick={() => void copy(`snippet-${snippetTab}`, activeSnippet, `${snippetTab} snippet`)}
+                      onClick={() => void handleCopySnippet(`snippet-${snippetTab}`, snippetTab)}
                     >
                       {copiedKey === `snippet-${snippetTab}` ? (
                         <>
@@ -826,8 +1130,9 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                   <tbody>
                     {filteredFiles.map((file) => {
                       const explorerUrl = buildExplorerTxUrl(file.sourceSig, file.chain);
-                      const torrentUrl = liveTorrentGateway ? fileTorrentUrl(file, liveTorrentGateway) : null;
-                      const isRowDownloading = downloadingId === file.id;
+                      const hasTorrentManifest = fileTorrentUrl(file) !== null;
+                      const isRowDownloading = downloadingIds.has(file.id);
+                      const isRowFailed = failedDownloadIds.has(file.id);
 
                       return (
                         <tr key={file.id} className="file-row-clickable">
@@ -897,23 +1202,41 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                                 )}
                               </button>
 
-                              <button
-                                type="button"
-                                className="file-icon-action"
-                                onClick={() => void handleDownloadFile(file)}
-                                disabled={isRowDownloading}
-                                title="Download from IQ Gateway"
-                              >
-                                <DownloadIcon size={13} />
-                                <span>{isRowDownloading ? "Downloading..." : "Download"}</span>
-                              </button>
-
-                              {torrentUrl && (
+                              {!file.noMediaPayload ? (
                                 <button
                                   type="button"
                                   className="file-icon-action"
-                                  onClick={() => void copy(`tor-${file.id}`, torrentUrl, ".torrent link")}
-                                  title="Copy .torrent WebSeed URL"
+                                  onClick={() => void handleDownloadFile(file)}
+                                  disabled={isRowDownloading}
+                                  title="Download from IQ Gateway"
+                                >
+                                  <DownloadIcon size={13} />
+                                  <span>
+                                    {isRowDownloading
+                                      ? "Downloading..."
+                                      : isRowFailed
+                                        ? "Retry"
+                                        : "Download"}
+                                  </span>
+                                </button>
+                              ) : (
+                                <a
+                                  href={buildGatewayViewUrl(file.manifestSig ?? file.sourceSig, file.chain, activeGateway)}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="file-icon-action"
+                                >
+                                  <span>/view/</span>
+                                  <ExternalLinkIcon size={11} />
+                                </a>
+                              )}
+
+                              {hasTorrentManifest && (
+                                <button
+                                  type="button"
+                                  className="file-icon-action"
+                                  onClick={() => void handleCopyFileTorrent(`tor-${file.id}`, file)}
+                                  title="Resolve and copy .torrent WebSeed URL for this file"
                                 >
                                   <span>{copiedKey === `tor-${file.id}` ? "Copied .torrent" : "Copy .torrent"}</span>
                                 </button>
@@ -1035,7 +1358,11 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
               <div className="proof-files-list">
                 {repo.files.map((file) => {
                   const hasTorrentManifest = fileTorrentUrl(file) !== null;
-                  const torrentUrl = liveTorrentGateway ? fileTorrentUrl(file, liveTorrentGateway) : null;
+                  const mediaEntry = proofMediaMap[file.id] ?? "checking";
+                  const resolvedMedia = mediaEntry !== "checking" && mediaEntry.available ? mediaEntry : null;
+                  const torrentEntry = proofTorrentMap[file.id] ?? (hasTorrentManifest ? "checking" : null);
+                  const resolvedTorrent =
+                    torrentEntry && torrentEntry !== "checking" && torrentEntry.available ? torrentEntry : null;
                   return (
                     <div key={file.id} className="proof-file-item">
                       <div className="proof-file-head">
@@ -1088,17 +1415,25 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                           <ShieldCheckIcon size={12} />
                           <span>Verify SHA-256 live</span>
                         </button>
+                        {!file.noMediaPayload && (
+                          resolvedMedia?.url ? (
+                            <a
+                              href={resolvedMedia.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="btn-secondary btn-sm"
+                            >
+                              <span>Gateway /media/</span>
+                              <ExternalLinkIcon size={11} />
+                            </a>
+                          ) : mediaEntry === "checking" ? (
+                            <span className="file-role-tag">Checking /media/...</span>
+                          ) : (
+                            <span className="file-role-tag">/media/ unavailable</span>
+                          )
+                        )}
                         <a
-                          href={buildGatewayMediaUrl(file.sourceSig, file.chain, activeGateway)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="btn-secondary btn-sm"
-                        >
-                          <span>Gateway /media/</span>
-                          <ExternalLinkIcon size={11} />
-                        </a>
-                        <a
-                          href={buildGatewayViewUrl(file.manifestSig ?? file.sourceSig, file.chain, activeGateway)}
+                          href={buildGatewayViewUrl(file.manifestSig ?? file.sourceSig, file.chain, resolvedMedia?.gateway ?? activeGateway)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="btn-secondary btn-sm"
@@ -1115,16 +1450,18 @@ aria2c -x 8 -s 8 -o "${primaryFile.filename}" "${primaryMediaUrl}"`;
                           <span>{file.chain === "solana" ? "Solscan Tx" : "BscScan Tx"}</span>
                           <ExternalLinkIcon size={11} />
                         </a>
-                        {torrentUrl ? (
+                        {resolvedTorrent?.url ? (
                           <a
-                            href={torrentUrl}
+                            href={resolvedTorrent.url}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="btn-secondary btn-sm"
                           >
                             Download .torrent
                           </a>
-                        ) : hasTorrentManifest && torrentGateway === null ? (
+                        ) : hasTorrentManifest && torrentEntry === "checking" ? (
+                          <span className="file-role-tag">Checking .torrent...</span>
+                        ) : hasTorrentManifest ? (
                           <span className="file-role-tag">.torrent unavailable</span>
                         ) : null}
                       </div>

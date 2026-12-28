@@ -6,9 +6,11 @@ See [ONCHAIN_HF_OUTLINE.md](./ONCHAIN_HF_OUTLINE.md) for the full architecture o
 
 ## Gateway Configuration
 
-By default, IQ Face routes across an ordered multi-gateway pool (`https://gateway.iqlabs.dev`, then `https://gateway.solanainternet.com`) and fails over automatically on `415`, `404`, `429`, `451`, `5xx`, and network errors across `/table/.../rows`, `/media/...`, and `/torrent/...` while verifying SHA-256, `X-IQ-Digest`, and RFC 9530 `Repr-Digest` identically across gateways.
+IQ Face routes across an ordered multi-gateway pool (`https://gateway.solanainternet.com` and `https://gateway.iqlabs.dev`). On this branch, `.env` sets `VITE_IQ_GATEWAY_URL=https://gateway.solanainternet.com` so model `/media/...` reads and `.torrent` WebSeeds hit the working host first while `gateway.iqlabs.dev` is missing those routes, keeping `gateway.iqlabs.dev` in the failover pool.
 
-Override the primary or fallback gateways at build time with Vite environment variables:
+All full GET and HEAD media/torrent requests require HTTP `200`, try other gateways before honoring bounded `Retry-After` waits on HTTP `202` preparing responses, and save browser downloads only after expected byte length, Web Crypto SHA-256, and any supplied `X-IQ-Digest` / RFC 9530 `Repr-Digest` headers agree. Files above 256 MiB require a matching `HEAD` `Content-Length` before opening a direct download.
+
+Override the primary or fallback gateways at build time with Vite environment variables (for example, once `gateway.iqlabs.dev` deploys octet-stream `/media` and `/torrent`):
 
 ```bash
 VITE_IQ_GATEWAY_URL=https://gateway.iqlabs.dev

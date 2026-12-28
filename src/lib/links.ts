@@ -142,6 +142,7 @@ export function fileTorrentUrl(
 export function buildWebSeedMagnetUri(
   file: Pick<ModelFileEntry, "filename" | "sourceSig" | "manifestSig" | "infoHash" | "chain">,
   gateway = DEFAULT_GATEWAY,
+  torrentGateway: string | null | undefined = gateway,
 ): string | null {
   if (!file.infoHash || !isValidInfoHash(file.infoHash)) {
     return null;
@@ -149,8 +150,13 @@ export function buildWebSeedMagnetUri(
   const infoHash = file.infoHash.toLowerCase();
   const ws = buildGatewayMediaUrl(file.sourceSig, file.chain, gateway);
   const params = new URLSearchParams({ dn: file.filename, ws });
-  if (file.chain === "solana" && file.manifestSig && isValidSolanaSig(file.manifestSig)) {
-    const origin = normalizeBaseUrl(gateway);
+  if (
+    torrentGateway &&
+    file.chain === "solana" &&
+    file.manifestSig &&
+    isValidSolanaSig(file.manifestSig)
+  ) {
+    const origin = normalizeBaseUrl(torrentGateway);
     params.set("tr", `${origin}/announce/${encodeURIComponent(file.manifestSig.trim())}`);
     params.set("xs", buildTorrentWebSeedUrl(file.manifestSig, origin));
   }
